@@ -55,7 +55,7 @@ int main() {
   assert(!lift.Start(lift_raised, 3000, 0));
   lift.Observe(frame, true, 10);
   assert(lift.Start(lift_raised, 3000, 10));
-  assert(lift.Info().command.motor_mV == 6000);
+  assert(lift.Info().command.motor_mV == 12000);
   frame = Frame(320, 215);
   for (int now = 20; now <= 220; now += 10) {
     lift.Observe(frame, true, now);
@@ -130,8 +130,8 @@ int main() {
     assert(schedule.Update(now));
   }
   timed.Observe(Frame(), true, 150);
-  assert(!schedule.Update(150));
-  assert(schedule.Info().fault);
+  assert(schedule.Update(150) && !schedule.Info().fault && !schedule.Done(channel::arm));
+  assert(schedule.WaitFinished(channel::arm) && schedule.Info().arm_timeouts == 1);
   assert(timed.Info().command.motor_mV == 0);
 
   // 55° 带载抬升停滞超过 600 ms 后仍可到位，持续卡住则由动作超时撤压。
@@ -142,20 +142,12 @@ int main() {
     const auto plateau = Frame(133, 26.6);
     loaded.observe(plateau, true, 10);
     assert(loaded.LiftTo(55, 4000));
-    const int initial_mV = loaded.info().left_mV;
     for (int now = 20; now <= 710; now += 10) {
       loaded.observe(plateau, true, now);
       assert(loaded.busy());
-      assert(loaded.info().left_mV == loaded.info().right_mV);
-      assert(loaded.info().left_mV <= 6000);
-      if (now <= 130)
-        assert(loaded.info().left_mV == initial_mV);
-      if (now == 180)
-        assert(loaded.info().left_mV > initial_mV && loaded.info().left_mV < 6000);
-      if (now >= 230)
-        assert(loaded.info().left_mV == 6000);
+      assert(loaded.info().left_mV == 12000 && loaded.info().right_mV == 12000);
     }
-    const auto destination = blocked ? plateau : Frame(134.6, 28.8);
+    const auto destination = blocked ? plateau : Frame(137, 32);
     const int deadline = blocked ? 4010 : 920;
     for (int now = 720; now <= deadline; now += 10) {
       loaded.observe(destination, true, now);
@@ -199,85 +191,80 @@ int main() {
   }
   assert(return_to_zero.at_target());
 
-  // 检查上升带载电压、双向减速、到位保持和停稳确认。
+  // 到目标附近仍用定电压，已经到目标但速度过高时切入保持，等停稳才完成。
   mechanisms::lift_controller assisted;
   assisted.observe(Frame(), true, 0);
   assert(assisted.zero_here(true) && assisted.LiftTo(65, 4000));
   assisted.observe(Frame(117.8, 12.8), true, 100);
-  assert(assisted.info().left_mV == 6000 && assisted.info().right_mV == 6000);
+  assert(assisted.info().left_mV == 12000 && assisted.info().right_mV == 12000);
   auto rising = Frame(142, 37);
-  rising.left_deg_s = rising.right_deg_s = 80;
+  rising.left_deg_s = rising.right_deg_s = 100;
   assisted.observe(rising, true, 200);
-  assert(assisted.info().reference_deg_s > 0 && assisted.info().reference_deg_s < 10);
-  assert(assisted.info().left_mV == 5000);
-  rising.left_deg += 2;
-  rising.right_deg += 2;
+  assert(assisted.info().left_mV == 12000 && assisted.info().reference_deg_s == 0);
+  rising.left_deg += 3;
+  rising.right_deg += 3;
   assisted.observe(rising, true, 210);
-  assert(assisted.info().reference_deg_s == 0 && assisted.info().left_mV == 0 && assisted.busy());
-  auto rebound = Frame(143.2, 38.6);
-  rebound.left_deg_s = rebound.right_deg_s = -25;
-  assisted.observe(rebound, true, 220);
-  assert(assisted.info().left_mV == 0 && assisted.busy());  // 短时回弹不能重新上电或提前开爪。
-  for (int now = 300; now <= 500; now += 100)
-    assisted.observe(Frame(145, 40), true, now);
+  assert(assisted.info().left_mV == 0 && assisted.busy());
+  for (int now : {300, 400, 500}) {
+    auto settled = Frame(147, 42);
+    settled.left_deg_s = settled.right_deg_s = now == 300 ? 20 : 0;
+    assisted.observe(settled, true, now);
+    assert(assisted.busy() && assisted.info().left_mV == 0);
+  }
+  assisted.observe(Frame(147, 42), true, 600);
   assert(assisted.at_target() && assisted.info().left_mV == 0);
   assert(assisted.LiftTo(10, 4000));
   assert(assisted.info().left_mV == -2500 && assisted.info().right_mV == -2500);
   auto falling = Frame(95, -10);
   falling.left_deg_s = falling.right_deg_s = -90;
-  assisted.observe(falling, true, 550);
+  assisted.observe(falling, true, 650);
   assert(assisted.info().reference_deg_s < 0 && assisted.info().reference_deg_s > -15);
   assert(assisted.info().left_mV > -2500);
   falling.left_deg -= 4;
   falling.right_deg -= 4;
-  assisted.observe(falling, true, 560);
+  assisted.observe(falling, true, 660);
   assert(assisted.info().reference_deg_s == 0 && assisted.info().left_mV == 0 && assisted.busy());
   auto placed = Frame(90, -15);
   placed.right_deg_s = 16;  // 已进入保持后，位置稳定即可确认放料高度。
-  for (int now : {600, 670}) {
+  for (int now : {700, 770}) {
     assisted.observe(placed, true, now);
     assert(assisted.busy());
   }
-  assisted.observe(placed, true, 680);
+  assisted.observe(placed, true, 780);
   assert(assisted.at_target() && assisted.info().left_mV == 0);
 
-  // 50° 抬升复现：速度突刺时保持基础电压，从下方进入内窗口才保持，回落超窗立即补回。
+  // 双侧均达到目标才算有效；低侧回落时保留 hold，回弹结束后再补抬。
   mechanisms::lift_controller displaced;
   displaced.observe(Frame(), true, 0);
   assert(displaced.zero_here(true) && displaced.LiftTo(50, 4000));
-  auto approach_spike = Frame(126.6, 23);
-  approach_spike.left_deg_s = approach_spike.right_deg_s = 67.4;
-  displaced.observe(approach_spike, true, 100);
-  assert(displaced.busy() && displaced.info().left_mV == 5000);
-  displaced.observe(Frame(128, 23.6), true, 160);
-  displaced.observe(Frame(128, 23.6), true, 200);
-  assert(displaced.busy() && displaced.info().left_mV >= 5000);
-  const auto acquired = Frame(129.4, 24.4);
-  displaced.observe(acquired, true, 300);
+  displaced.observe(Frame(131.6, 24.4), true, 100);
+  assert(displaced.busy() && displaced.info().left_mV == 12000);
+  displaced.observe(Frame(132, 27), true, 200);
   assert(displaced.busy() && displaced.info().left_mV == 0);
-  displaced.observe(Frame(126.2, 22.2), true, 320);
-  assert(displaced.busy() && displaced.info().left_mV >= 5000);
-  displaced.observe(acquired, true, 340);
-  auto close_with_noise = Frame(130.8, 24.4);
-  close_with_noise.right_deg_s = 16;
-  for (int now : {440, 540, 630}) {
-    displaced.observe(close_with_noise, true, now);
+  auto rebound = Frame(130.8, 24.4);
+  rebound.right_deg_s = -25;
+  for (int now : {220, 300, 400, 440}) {
+    displaced.observe(rebound, true, now);
     assert(displaced.busy() && displaced.info().left_mV == 0);
   }
-  displaced.observe(close_with_noise, true, 640);
+  rebound.right_deg_s = 0;
+  displaced.observe(rebound, true, 450);
+  assert(displaced.busy() && displaced.info().left_mV == 12000);
+  for (int now : {460, 560, 660})
+    displaced.observe(Frame(132, 27), true, now);
   assert(displaced.at_target());
 
-  // 单侧还在推进时不启动两侧停滞补力。
+  // 高侧已到允许上边界时撤压，低侧不足时保持，最终仍按超时失败。
   mechanisms::lift_controller one_side;
   one_side.observe(Frame(), true, 0);
-  assert(one_side.zero_here(true));
-  one_side.observe(Frame(130, 25), true, 10);
-  assert(one_side.LiftTo(58, 4000));
-  for (int now = 20; now <= 710; now += 10) {
-    one_side.observe(Frame(130 + (now - 10) / 80.0, 25), true, now);
-    assert(one_side.busy());
-    assert(one_side.info().left_mV == static_cast<int>(5000 + 29 * one_side.info().reference_deg_s));
+  assert(one_side.zero_here(true) && one_side.LiftTo(58, 500));
+  for (int now = 100; now < 500; now += 100) {
+    one_side.observe(Frame(143, 32), true, now);
+    assert(one_side.busy() && one_side.info().left_mV == 0);
   }
+  one_side.observe(Frame(143, 32), true, 500);
+  assert(one_side.info().result == mechanisms::state::error);
+  assert(!std::strcmp(one_side.info().status, "TIMEOUT"));
 
   mechanisms::lift_adapter stale;
   stale.Observe(Frame(), true, 0);

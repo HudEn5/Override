@@ -50,7 +50,9 @@ int main() {
                        config::AutoTurnControl(config::TurnControl()),
                        config::RouteCornerControl(config::CornerControl()));
   Autonomous.ConfigurePoint(config::PointControl());
-  static mechanisms::lift_adapter ArmController;
+  mechanisms::lift_config lift_settings;
+  lift_settings.up_mV = config::ARM_UP_VOLTAGE;
+  static mechanisms::lift_adapter ArmController(lift_settings);
   static mechanisms::arm_tuning_test ArmTuning(config::ARM_TUNING_MIN_UP_MV, config::ARM_TUNING_MAX_UP_MV,
                                               config::ARM_TUNING_DOWN_MV, config::ARM_TUNING_MAX_DEG,
                                               config::ARM_TUNING_PULSE_MS);

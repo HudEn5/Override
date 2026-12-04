@@ -135,12 +135,13 @@ struct height_calibration {
   height_point points[3];
 };
 struct lift_config {
-  // 两台电机通过同一根轴：使用相对零点的平均输出轴角度，不是高度或关节角度。
+  // 两台电机共轴，所有角度均为相对零点的电机输出轴角度。
   double minimum_deg = 0, maximum_deg = 600;
-  // 5 V 带 Pin 能通过全行程；下降实测 -2.5 V 过快，使用较低的前馈和目标速度。
+  int up_mV = 12000;  // 定电压抬升，主程序沿用手控上升电压。
+  double up_capture_offset_deg = 2, up_tolerance_deg = 5, up_capture_lead_ms = 50;
+  // 下降闭环保留原来的电压与过冲修正。
   int up_cruise_mV = 5000, up_approach_mV = 5000;
-  double up_support_zone_deg = 6;  // 距目标这么近时，上升电压至少给末段前馈值。
-  int up_stall_assist_mV = 1000;  // 上升末段两侧停滞时的最大补力，仍受上升电压上限约束。
+  int up_stall_assist_mV = 1000;  // 下降过冲后向上修正的补力。
   int down_cruise_mV = 1400, down_approach_mV = 650;
   int maximum_up_mV = 6000, maximum_down_mV = 2500;
   double max_up_deg_s = 80, max_down_deg_s = 60;
@@ -247,8 +248,8 @@ class lift_controller {
       return fail("NO ZERO");
     if (!std::isfinite(target_deg) || target_deg < config.minimum_deg || target_deg > config.maximum_deg)
       return fail("TARGET LIMIT");
-    raising = target_deg != 0 && target_deg > value.position_deg();
-    settle_duration = target_deg > 0 && target_deg < value.position_deg() ? config.down_to_height_settle_ms
+    raising = target_deg > 0 && target_deg > std::min(value.left_deg, value.right_deg);
+    settle_duration = !raising && target_deg > 0 && target_deg < value.position_deg() ? config.down_to_height_settle_ms
                                                                         : config.settle_ms;
     value.target_deg = target_deg;
     value.result = state::running;
@@ -312,7 +313,9 @@ class lift_controller {
                               config.max_up_deg_s,
                               config.max_down_deg_s,
                               config.approach_deg,
-                              config.up_support_zone_deg,
+                              config.up_capture_offset_deg,
+                              config.up_tolerance_deg,
+                              config.up_capture_lead_ms,
                               config.velocity_kP,
                               config.rate_filter_ms,
                               config.tolerance_deg,
@@ -336,7 +339,9 @@ class lift_controller {
            config.maximum_up_mV > 0 && config.maximum_up_mV <= 12000 && config.maximum_down_mV > 0 &&
            config.maximum_down_mV <= 12000 && config.tolerance_deg > 0 && config.stopped_deg_s > 0 &&
            config.up_approach_mV >= 0 && config.up_approach_mV <= config.up_cruise_mV &&
-           config.up_cruise_mV <= config.maximum_up_mV && config.up_support_zone_deg > 0 &&
+           config.up_cruise_mV <= config.maximum_up_mV && config.up_mV > 0 && config.up_mV <= 12000 &&
+           config.up_capture_offset_deg >= 0 && config.up_capture_offset_deg <= config.up_tolerance_deg &&
+           config.up_capture_lead_ms >= 0 &&
            config.up_stall_assist_mV >= 0 && config.up_stall_assist_mV <= config.maximum_up_mV &&
            config.down_approach_mV >= 0 &&
            config.down_approach_mV <= config.down_cruise_mV && config.down_cruise_mV <= config.maximum_down_mV &&
@@ -396,11 +401,86 @@ class lift_controller {
       }
     }
     if (value.reference_deg_s > 0 && remaining_deg <= config.approach_deg + config.hold_capture_deg &&
-        (raising || stopped())) {
+        stopped()) {
       const double ramp = (now - last_progress_ms - config.assist_delay_ms) / config.assist_ramp_ms;
       const double assist = std::min(1.0, std::max(0.0, ramp));
       value.left_mV = value.right_mV = voltage(value.left_mV + config.up_stall_assist_mV * assist);
     }
+  }
+  void track_settle(bool ready) {
+    if (!ready) {
+      settle_started = -1;
+      return;
+    }
+    if (settle_started < 0 ||
+        std::fabs(value.left_deg - settle_left_deg) > config.hold_drift_deg ||
+        std::fabs(value.right_deg - settle_right_deg) > config.hold_drift_deg) {
+      settle_started = now;
+      settle_left_deg = value.left_deg;
+      settle_right_deg = value.right_deg;
+    }
+    if (now - settle_started >= settle_duration) {
+      value.result = state::done;
+      value.status = "DONE";
+    }
+  }
+  void update_raise() {
+    const double low = std::min(value.left_deg, value.right_deg);
+    const double high = std::max(value.left_deg, value.right_deg);
+    const double upper = std::min(config.maximum_deg, value.target_deg + config.up_tolerance_deg);
+    const double capture = std::min(upper, value.target_deg + config.up_capture_offset_deg);
+    const bool in_window = low >= value.target_deg && high <= upper;
+    const bool quiet = stopped();
+    // 已越过目标时，速度较高则提前切入 hold，给惯性留出上边界余量。
+    const double travel = std::max(data.left_deg_s, data.right_deg_s) * config.up_capture_lead_ms / 1000;
+    const bool approach_upper = in_window && high + travel >= upper;
+    if (hold_started < 0 && (low >= capture || high >= upper || (in_window && quiet) || approach_upper))
+      hold_started = now;
+    // 等回弹结束再补抬。高侧达到上边界时停止施加电压，由原 timeout 收尾。
+    if (hold_started >= 0 && now - hold_started >= config.hold_recheck_ms &&
+        quiet && low < value.target_deg && high < upper)
+      hold_started = -1;
+    if (hold_started >= 0) {
+      value.left_mV = value.right_mV = 0;
+      value.status = in_window ? "SETTLING" : "HOLDING";
+      track_settle(in_window && quiet);
+    } else {
+      value.left_mV = value.right_mV = config.up_mV;
+      value.status = "MOVING";
+      track_settle(false);
+    }
+  }
+  void update_lower() {
+    const double error = value.target_deg - value.position_deg();
+    const double remaining_deg = std::fabs(error);
+    const bool in_window = remaining_deg <= config.tolerance_deg;
+    const bool capture = remaining_deg <= config.hold_capture_deg ||
+                         (in_window && (value.target_deg == 0 || stopped()));
+    if (hold_started < 0 && capture)
+      hold_started = now;
+    if (hold_started >= 0 && (in_window || now - hold_started < config.hold_recheck_ms)) {
+      value.left_mV = value.right_mV = 0;
+      value.status = in_window ? "SETTLING" : "HOLDING";
+      // 保留下降时按角度变化判断停稳，避免回零速度瞬时跳动影响放料。
+      track_settle(in_window);
+    } else {
+      hold_started = -1;
+      settle_started = -1;
+      value.status = "MOVING";
+      const double fraction = std::min(1.0, (remaining_deg - config.hold_capture_deg) / config.approach_deg);
+      const bool up = error > 0;
+      const int near_mV = up ? config.up_approach_mV : config.down_approach_mV;
+      const int cruise_mV = up ? config.up_cruise_mV : config.down_cruise_mV;
+      const double feedforward = std::copysign(near_mV + (cruise_mV - near_mV) * fraction, error);
+      value.reference_deg_s = std::copysign((up ? config.max_up_deg_s : config.max_down_deg_s) * fraction, error);
+      const double raw = feedforward + config.velocity_kP * (value.reference_deg_s - value.measured_deg_s);
+      if (!std::isfinite(raw)) {
+        fail("CONTROL");
+        return;
+      }
+      value.left_mV = value.right_mV = voltage(raw);
+    }
+    apply_upward_assist(remaining_deg);
   }
   void update() {
     const double dt = now - previous_update;
@@ -417,57 +497,14 @@ class lift_controller {
       fail("POSITION LIMIT");
       return;
     }
-    const double error = value.target_deg - value.position_deg();
     const double rate = 0.5 * data.left_deg_s + 0.5 * data.right_deg_s;
     value.measured_deg_s += (rate - value.measured_deg_s) * dt / (config.rate_filter_ms + dt);
-    const double remaining_deg = std::fabs(error);
-    const bool in_window = remaining_deg <= config.tolerance_deg;
-    // 从下方逼近时进入内窗口再保持；已越过目标但仍在到位范围内也可保持。
-    const bool capture = raising ? in_window && error <= config.hold_capture_deg
-                                 : remaining_deg <= config.hold_capture_deg ||
-                                       (in_window && (value.target_deg == 0 || stopped()));
-    const bool dropped = raising && error > config.tolerance_deg;
     value.reference_deg_s = 0;
-    if (hold_started < 0 && capture)
-      hold_started = now;
-    if (hold_started >= 0 && (in_window || (!dropped && now - hold_started < config.hold_recheck_ms))) {
-      value.left_mV = value.right_mV = 0;
-      value.status = in_window ? "SETTLING" : "HOLDING";
-      if (!in_window) {
-        settle_started = -1;
-      } else if (settle_started < 0 ||
-                 std::fabs(value.left_deg - settle_left_deg) > config.hold_drift_deg ||
-                 std::fabs(value.right_deg - settle_right_deg) > config.hold_drift_deg) {
-        // 用两侧角度的变化判断停稳，避免瞬时速度跳动打断等待。
-        settle_started = now;
-        settle_left_deg = value.left_deg;
-        settle_right_deg = value.right_deg;
-      }
-      if (in_window && now - settle_started >= settle_duration) {
-        value.result = state::done;
-        value.status = "DONE";
-      }
-    } else {
-      hold_started = -1;
-      settle_started = -1;
-      value.status = "MOVING";
-      const double fraction = std::min(1.0, (remaining_deg - config.hold_capture_deg) / config.approach_deg);
-      const bool up = error > 0;
-      const int near_mV = up ? config.up_approach_mV : config.down_approach_mV;
-      const int cruise_mV = up ? config.up_cruise_mV : config.down_cruise_mV;
-      const double feedforward = std::copysign(near_mV + (cruise_mV - near_mV) * fraction, error);
-      value.reference_deg_s = std::copysign((up ? config.max_up_deg_s : config.max_down_deg_s) * fraction, error);
-      const double raw = feedforward + config.velocity_kP * (value.reference_deg_s - value.measured_deg_s);
-      if (!std::isfinite(raw)) {
-        fail("CONTROL");
-        return;
-      }
-      const bool needs_up_support = raising && up && remaining_deg <= config.up_support_zone_deg;
-      const double supported = needs_up_support ? std::max(raw, static_cast<double>(config.up_approach_mV)) : raw;
-      value.left_mV = value.right_mV = voltage(supported);
-    }
-    apply_upward_assist(remaining_deg);
-    // 截止时刻已满足到位/停稳可DONE，仍在运行则与调度器一致立即撤压。
+    if (raising)
+      update_raise();
+    else
+      update_lower();
+    // 截止时刻已满足到位/停稳可 DONE，仍在运行立即撤压。
     if (busy() && value.elapsed_ms >= timeout)
       fail("TIMEOUT");
   }
@@ -615,6 +652,9 @@ inline drive::motion_state RouteState(state value) {
 // 每轮先 Observe 输入快照，调度器再 Update；没有新反馈时禁止继续使用旧数据。
 class lift_adapter : public mechanism::controller {
  public:
+  explicit lift_adapter(const lift_config& settings = lift_config()) {
+    control.configure(settings);
+  }
   void Observe(const feedback& frame, bool permitted, double now) {
     data = frame;
     allowed = permitted;

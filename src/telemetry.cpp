@@ -56,7 +56,7 @@ void PrintMotion(unsigned int sequence, const test_info& test) {
 // 唯一串口打印线程。锁内只复制状态，所有格式化和外设访问都在锁外完成。
 void DriveTelemetry() {
   unsigned teach_batch = 0, teach_index = 0;
-  unsigned reported_route = 0;
+  unsigned reported_route = 0, arm_timeout_run = 0, reported_arm_timeouts = 0;
   unsigned reported_arm_pulse = 0;
   vex::timer teach_poll;
   while (true) {
@@ -98,6 +98,14 @@ void DriveTelemetry() {
         const auto& a = info.automatic;
         printf("DRA,%u,%.1f,%u,%u,%d,%d,%d,%d,%d\n", value.sequence, a.time_ms, a.run, a.step,
                static_cast<int>(a.motion), a.active, a.finished, a.waiting, static_cast<int>(a.result));
+        if (a.run != arm_timeout_run) {
+          arm_timeout_run = a.run;
+          reported_arm_timeouts = 0;
+        }
+        if (a.mechanisms.arm_timeouts > reported_arm_timeouts) {
+          reported_arm_timeouts = a.mechanisms.arm_timeouts;
+          printf("DMT,%u,%.1f,%u,%u\n", value.sequence, a.time_ms, a.run, reported_arm_timeouts);
+        }
         const bool new_terminal = a.finished && a.run != reported_route;
         const auto& lift = info.lift;
         const auto& arm = a.mechanisms.channels[static_cast<int>(mechanism::channel::arm)];

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstring>
 #include "drive-control.h"
 #include "driver-control-logic.h"
 
@@ -37,7 +38,7 @@ class controller {
   virtual void Cancel() = 0;
 };
 struct action_info {
-  bool claimed = false;
+  bool claimed = false, timed_out = false;
   int preset = 0;
   request action;
   double started_ms = 0, timeout_ms = 0;
@@ -45,6 +46,7 @@ struct action_info {
 };
 struct info {
   action_info channels[3];
+  unsigned arm_timeouts = 0;
   const char* fault = nullptr;
 };
 
@@ -119,19 +121,22 @@ class scheduler {
     previous_time = now;
     for (unsigned i = 0; i < 3; ++i) {
       auto& action = data.channels[i];
-      if (!action.claimed)
+      if (!action.claimed || action.timed_out)
         continue;
       const bool was_done = action.feedback.state == drive::motion_state::done;
-      if (now - action.started_ms > action.timeout_ms && !was_done)
+      const double elapsed = now - action.started_ms;
+      const bool late = !was_done && elapsed > action.timeout_ms;
+      if (late && i != arm_index)
         return Fail("MECH TIMEOUT");
       adapters[i]->Update(now);
-      if (!Read(i))
+      if (!Read(i, !was_done))
         return false;
       if (was_done && action.feedback.state != drive::motion_state::done)
         return Fail("MECH STATE");
-      if (action.feedback.state == drive::motion_state::running &&
-          now - action.started_ms >= action.timeout_ms)
-        return Fail("MECH TIMEOUT");
+      if (!action.timed_out &&
+          (late || (action.feedback.state == drive::motion_state::running && elapsed >= action.timeout_ms)) &&
+          !HandleTimeout(i))
+        return false;
     }
     return true;
   }
@@ -144,6 +149,12 @@ class scheduler {
   bool Done(channel value) const {
     return Valid(value) && data.channels[static_cast<int>(value)].claimed &&
            data.channels[static_cast<int>(value)].feedback.state == drive::motion_state::done;
+  }
+  bool WaitFinished(channel value) const {
+    return Claimed(value) && (Done(value) || data.channels[static_cast<int>(value)].timed_out);
+  }
+  bool TimeoutArmWait() {
+    return data.channels[arm_index].feedback.state == drive::motion_state::running && HandleTimeout(arm_index);
   }
   bool Claimed(channel value) const {
     return Valid(value) && data.channels[static_cast<int>(value)].claimed;
@@ -193,6 +204,7 @@ class scheduler {
   }
 
  private:
+  static constexpr unsigned arm_index = static_cast<unsigned>(channel::arm);
   static bool ValidRequest(channel value, const request& action) {
     switch (action.kind) {
       case operation::preset:
@@ -212,13 +224,30 @@ class scheduler {
     const int i = static_cast<int>(stop);
     return i >= 0 && i <= 3;
   }
-  bool Read(unsigned i) {
+  // 超时只撤掉手臂输出。保留失败终态，等待步骤可以继续，其他通道照常工作。
+  bool HandleTimeout(unsigned i) {
+    if (i != arm_index)
+      return Fail("MECH TIMEOUT");
+    auto& action = data.channels[i];
+    adapters[i]->Cancel();
+    action.feedback.state = drive::motion_state::cancelled;
+    action.feedback.command.motor_mV = 0;
+    action.feedback.command.stop = manual::stopping::hold;
+    action.feedback.reason = "TIMEOUT";
+    action.timed_out = true;
+    ++data.arm_timeouts;
+    return true;
+  }
+  bool Read(unsigned i, bool allow_arm_timeout = false) {
     auto& action = data.channels[i];
     action.feedback = adapters[i]->Info();
     const auto& s = action.feedback;
     if (!s.reason || !ValidStop(s.command.stop) || s.command.motor_mV < -12000 ||
         s.command.motor_mV > 12000 || (i == 2 && s.command.motor_mV != 0))
       return Fail("MECH OUTPUT");
+    if (allow_arm_timeout && i == arm_index && s.state == drive::motion_state::error &&
+        std::strcmp(s.reason, "TIMEOUT") == 0)
+      return HandleTimeout(i);
     if (s.state == drive::motion_state::error || s.state == drive::motion_state::cancelled)
       return Fail(s.reason);
     if (s.state != drive::motion_state::running && s.state != drive::motion_state::done)

@@ -500,7 +500,7 @@ class autonomous_program {
                                                        : turn_settings);
   }
   void FinishRoutine() {
-    FinishRoutine("DONE", route_result::done);
+    FinishRoutine(Mechanisms.Info().arm_timeouts ? "DONE ARM TO" : "DONE", route_result::done);
   }
   void FinishRoutine(const char* status, route_result result = route_result::error) {
     info.elapsed_ms = info.active && route_started_at >= 0 && std::isfinite(route_time) && route_time >= route_started_at

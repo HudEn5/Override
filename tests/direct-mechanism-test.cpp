@@ -28,6 +28,10 @@ void autonomous_program::RunRoutine() {
   else if (scenario == 6)
     RunRoute({ClawClose(30, 12, 2, 50), WaitMechanism(channel::claw, 100),
               Wait(200, 300), ClawOpen(30, 12, 100), WaitMechanism(channel::claw, 100)});
+  else if (scenario == 7)
+    RunRoute({ClawClose(30, 12, 4, 100), WaitMechanism(channel::claw, 100),
+              LiftTo(100, 100), WaitMechanism(channel::arm, 100), Wait(200, 300),
+              LiftTo(30, 4000), WaitMechanism(channel::arm, 4000), ClawOpen(30, 12, 100)});
   else
     RunRoute({ClawClose(500, 12, 50), DriveStraight(300, 540, 5000)});
 }
@@ -118,7 +122,8 @@ int main() {
   assert(normal.program.Info().result == route_result::done);
   assert(normal.overlap && !normal.drive_before_close && normal.saw_12 && normal.saw_open);
   assert(normal.arm.LiftInfo().target_deg == 100);
-  assert(std::fabs(normal.arm.LiftInfo().position_deg() - 100) <= 2);
+  assert(normal.arm.LiftInfo().left_deg >= 100 && normal.arm.LiftInfo().right_deg >= 100);
+  assert(normal.arm.LiftInfo().position_deg() <= 105);
   assert(normal.applied.arm_mV == 0 && normal.applied.claw_mV == 0);
   assert(normal.program.Info().left_mV == 0 && normal.program.Info().right_mV == 0);
 
@@ -190,7 +195,9 @@ int main() {
   scenario = 3;
   robot arm_timeout;
   arm_timeout.Run();
-  assert(arm_timeout.program.Info().result == route_result::error);
+  assert(arm_timeout.program.Info().result == route_result::done);
+  assert(!std::strcmp(arm_timeout.program.Info().status, "DONE ARM TO"));
+  assert(arm_timeout.program.Info().mechanisms.arm_timeouts == 1);
   assert(arm_timeout.now == 110 && arm_timeout.applied.arm_mV == 0);
   scenario = 4;
   robot zero;
@@ -222,6 +229,17 @@ int main() {
     grip_cancel.Tick();
   grip_cancel.Tick(false);
   assert(grip_cancel.program.Info().result == route_result::cancelled && grip_cancel.applied.claw_mV == 0);
+
+  scenario = 7;
+  robot recovered;
+  while (recovered.program.Info().mechanisms.arm_timeouts == 0 && recovered.now < 300)
+    recovered.Tick();
+  assert(recovered.program.Info().active && recovered.program.Info().step == 4);
+  assert(recovered.applied.arm_mV == 0 && recovered.applied.claw_mV == 4000);
+  recovered.Run();
+  const auto& end = recovered.program.Info();
+  assert(end.result == route_result::done && end.mechanisms.arm_timeouts == 1 && recovered.saw_open);
+  assert(recovered.arm.LiftInfo().left_deg >= 30 && recovered.arm.LiftInfo().right_deg >= 30);
 #endif
   std::puts(
       "Direct mechanisms passed: first-cycle close, imported sequence, overlap/join, limits, deadlines, "

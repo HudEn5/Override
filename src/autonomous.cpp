@@ -237,9 +237,14 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
       route_step_started = true;
     }
     bool done = false;
+    const double elapsed = route_time - action_started_at;
+    const bool arm_wait = command.kind == route::action::mechanism_wait &&
+                          command.mechanism_channel == mechanism::channel::arm;
     if (command.kind == route::action::mechanism_wait) {
       info.status = "WAIT MECH";
-      done = Mechanisms.Done(command.mechanism_channel);
+      done = Mechanisms.WaitFinished(command.mechanism_channel);
+      if (arm_wait && !done && elapsed >= command.timeout_ms)
+        done = Mechanisms.TimeoutArmWait();
     } else if (command.kind == route::action::wait) {
       info.status = "WAIT";
       done = route_time - wait_started >= command.duration_ms;
@@ -250,8 +255,8 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
     // 组合阶段不重置总计时；rolling块内由执行器逐命令计时。
     const bool rolling =
         command.kind == route::action::drive_turn_drive && command.transition == route::turn_mode::rolling;
-    const double elapsed = route_time - action_started_at;
-    if (!rolling && (elapsed > command.timeout_ms || (!done && elapsed >= command.timeout_ms))) {
+    if (!rolling && !(arm_wait && done) &&
+        (elapsed > command.timeout_ms || (!done && elapsed >= command.timeout_ms))) {
       FinishRoutine("TIMEOUT");
       return;
     }

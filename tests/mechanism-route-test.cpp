@@ -164,22 +164,27 @@ int main() {
     input.toggle = true;
     assert(!driver.Update(input, true, 5, 6000, 12000, 4000, 6000).toggle_piston);
   }
-  for (int kind : {1, 2, 3, 5, 6, 8, 9, 10}) {
+  for (int kind : {2, 3, 5, 6, 8, 9}) {
     scenario = kind;
     fixture f(kind != 5 && kind != 6);
     f.arm.duration = 1000;
     f.Run();
     assert(f.program.Info().result == route_result::error);
-    if (kind == 1)
-      assert(!std::strcmp(f.program.Info().status, "MECH TIMEOUT"));
     if (kind == 2)
       assert(!std::strcmp(f.program.Info().status, "MECH BUSY"));
     if (kind == 3)
       assert(!std::strcmp(f.program.Info().status, "MECH NOT STARTED"));
     if (kind == 5)
       assert(!std::strcmp(f.program.Info().status, "MECH NOT BOUND"));
-    if (kind == 10)
-      assert(!std::strcmp(f.program.Info().status, "TIMEOUT"));
+  }
+  for (int kind : {1, 10}) {
+    scenario = kind;
+    fixture f;
+    f.arm.duration = 1000;
+    f.Run();
+    const auto& end = f.program.Info();
+    assert(end.result == route_result::done && !std::strcmp(end.status, "DONE ARM TO"));
+    assert(end.step == (kind == 1 ? 2u : 3u) && end.mechanisms.arm_timeouts == 1);
   }
   for (double duration : {100., 200.}) {
     scenario = 4;
