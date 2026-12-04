@@ -44,25 +44,25 @@ struct Motor {
 };
 
 // 底盘端口、齿轮比和反转方向按本赛季提供的设备配置填写。
-const Motor LF = {16, vex::ratio6_1, true};
-const Motor LM = {1, vex::ratio6_1, false};
-const Motor LBD = {11, vex::ratio6_1, true};
-const Motor LBU = {13, vex::ratio6_1, false};
+const Motor LF = {17, vex::ratio6_1, true};
+const Motor LM = {18, vex::ratio6_1, false};
+const Motor LBD = {19, vex::ratio6_1, true};
+const Motor LBU = {20, vex::ratio6_1, false};
 const Motor RF = {6, vex::ratio6_1, false};
-const Motor RM = {5, vex::ratio6_1, true};
+const Motor RM = {8, vex::ratio6_1, true};
 const Motor RBD = {9, vex::ratio6_1, false};
 const Motor RBU = {10, vex::ratio6_1, true};
 const Motor LEFT_DRIVE[4] = {LF, LM, LBD, LBU};
 const Motor RIGHT_DRIVE[4] = {RF, RM, RBD, RBU};
 
 // 双电机手臂和夹爪；两侧手臂接收同一指令，反转方向由各自配置处理。
-const Motor ArmL = {3, vex::ratio36_1, false};
+const Motor ArmL = {11, vex::ratio36_1, false};
 const Motor ArmR = {2, vex::ratio36_1, true};
-const Motor Claw = {15, vex::ratio18_1, true};  // 小电机
+const Motor Claw = {1, vex::ratio18_1, true};  // 小电机
 const Motor STRUCTURE_MOTORS[3] = {ArmL, ArmR, Claw};
 const char TogglePiston = 'H';
 const bool PISTON_INITIAL_STATE = false;
-// 手控按键直接给电压；自动机构目标/PID/时长在 mechanisms.h 中配置。
+// 上升电压同时用于手控和自动抬升；手控下降电压与自动下降独立。
 // 两个值均填写正数，单位 mV；动作方向由 ARM_UP_DIRECTION 统一处理。
 constexpr int ARM_UP_VOLTAGE = 12000;
 constexpr int ARM_DOWN_VOLTAGE = 4000;

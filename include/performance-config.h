@@ -116,7 +116,7 @@ inline drive::straight_config SprintStraightControl(drive::straight_config cfg) 
   cfg.motion.braking_delay_ms = 35;
   cfg.motion.position_kP = 2.0;
   cfg.pid.kP = 18;
-  cfg.heading.kP = 750;
+  cfg.heading.kP = 650;
   cfg.heading.kD = 10;
   cfg.heading.max_correction_mV = 1500;
   for (auto* ff : {&cfg.left_forward, &cfg.right_forward, &cfg.left_reverse, &cfg.right_reverse})
