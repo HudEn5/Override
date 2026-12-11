@@ -34,6 +34,16 @@ struct fixture {
   }
 };
 int main() {
+  fixture rolling;
+  rolling.Step();
+  rolling.input.test_previous = true;
+  rolling.Step();
+  assert(rolling.Selection.RollingTest() && !rolling.access.autonomous);
+  rolling.Release();
+  assert(rolling.access.autonomous && rolling.Selection.RollingTest());
+  rolling.field = true;
+  rolling.Step();
+  assert(!rolling.Selection.RollingTest());
   fixture teaching;
   teaching.Step();
   teaching.input.test_next = true;

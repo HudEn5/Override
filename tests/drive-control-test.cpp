@@ -90,7 +90,11 @@ int main() {
   assert(value.rejected_rpm_mask == 0 && value.velocity_valid);
   motors[0].position_deg += 10000;
   value = guarded.Update(motors, 80);
-  assert(!value.encoder_velocity_valid);  // 位置跳变也不能送入 TP。
+  assert(!value.encoder_velocity_valid && value.encoder.position_pair_mask == 15 && value.encoder.jump_mask == 1);
+  motors[2].position_valid = false;
+  value = guarded.Update(motors, 100);
+  assert(!value.encoder_velocity_valid && value.encoder.position_pair_mask == 11 && !value.encoder.jump_mask);
+  motors[2].position_valid = true;
   drive::velocity_sampler no_fallback;
   motors[3].rpm = -1510;
   value = no_fallback.Update(motors, 0);

@@ -17,7 +17,7 @@ export const TURN_PROFILE_HEADER = 'sequence,turn_time_ms,elapsed_ms,reference_d
 export const POSE_HEADER = 'sequence,pose_time_ms,x_mm,y_mm,heading_deg,valid,needs_reset';
 export const CORNER_HEADER = 'sequence,corner_time_ms,elapsed_ms,phase,state,distance_mm,remaining_mm,angle_deg,reference_deg,error_deg,rate_deg_s,center_rpm,left_target_rpm,right_target_rpm,left_command_mV,right_command_mV';
 
-export const ROLLING_HEADER = 'sequence,rolling_time_ms,elapsed_ms,phase,state,distance_mm,segment_remaining_mm,angle_deg,reference_deg,error_deg,rate_deg_s,center_rpm,left_target_rpm,right_target_rpm,left_command_mV,right_command_mV,completed_turns,total_turns';
+export const ROLLING_HEADER = 'sequence,rolling_time_ms,elapsed_ms,phase,state,distance_mm,segment_remaining_mm,angle_deg,reference_deg,error_deg,rate_deg_s,center_rpm,left_target_rpm,right_target_rpm,left_command_mV,right_command_mV,completed_turns,total_turns,measured_entry_mm_s,lateral_mm';
 
 // 字段数正确仍可能是串口错位。检查整数、标志和枚举，不将明显破损的数值写入 CSV。
 function validFields(kind, f) {
@@ -110,7 +110,7 @@ export class DriveLines {
       if (!legacy && !diagnostic && !heading && !velocity && !profile && !quality && !turn && !corner && !rolling && !tuning && !route && !push && !turnProfile && !pose && !record.startsWith('DS2,')) { this.other++; continue; }
       const fields = record.slice(4).split(',');
       if (rolling) {
-        if (fields.length !== 18 || fields.some(x => !x.trim() || !Number.isFinite(Number(x))) || !validFields('DRL', fields)) this.malformed++;
+        if ((fields.length !== 18 && fields.length !== 20) || fields.some(x => !x.trim() || !Number.isFinite(Number(x))) || !validFields('DRL', fields)) this.malformed++;
         else { this.rolling++; this.onRolling(fields); }
         continue;
       }
@@ -235,7 +235,7 @@ export async function capture(seconds) {
   fields => { fs.writeSync(pushes, `${fields.join(',')}\n`); latestPush = fields; latestKind = 'push'; latestMotionSequence = Number(fields[0]); },
   fields => fs.writeSync(turnProfiles, `${fields.join(',')}\n`),
   fields => { fs.writeSync(poses, `${fields.join(',')}\n`); latestPose = fields; },
-  fields => { fs.writeSync(rolling, `${fields.join(',')}\n`); latestRolling = fields; latestKind = 'rolling'; latestMotionSequence = Number(fields[0]); });
+  fields => { fs.writeSync(rolling, `${fields.join(',')}${fields.length === 18 ? ',,' : ''}\n`); latestRolling = fields; latestKind = 'rolling'; latestMotionSequence = Number(fields[0]); });
   fs.writeSync(csv, `${HEADER}\n`);
   console.log(`只读采集 ${seconds}s，设备 ${device.platform} ${device.device}，VS Code ID=${device.instanceId}`);
   console.log(`CSV: ${stem}.csv`);

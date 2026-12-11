@@ -11,7 +11,7 @@
 | 分支 | `src/route.cpp` 内的路线 |
 | --- | --- |
 | `main` | 默认路线 10，演示闭爪、抬升与直行并行、开爪。0～9 号底盘测试可切换 |
-| `feat/odometry` | 蓝方实车候选，包含预装 Pin 放蓝座、车尾贴墙与翻 Toggle、绕行取 Pin + Cup 并返回放料。最近一轮遥控器记录 **16.02 秒**，参赛路线待定 |
+| `feat/odometry` | 蓝方实车候选，包含预装 Pin 放蓝座、车尾贴墙与翻 Toggle、绕行取 Pin + Cup 并返回放料。当前 ↓ 整线使用 `reverse_pickup`，包含中线取件与导入桶取件；本次交接的上机步骤见[蓝方交接说明](docs/BLUE_HANDOFF.md) |
 
 验证范围：多弯路线已有一轮DONE；新Swing左右各一轮DONE，均1273ms，停后误差约0.51°/0.30°，重复性待验。MoveToPoint原版本曾在目标(300,300)产生8.28mm推算偏差，本版加入直行前有界重新对准，模型通过，尚待实车复测。5mm判据不等于已证明的地面定位精度；无独立里程计时横向侧滑不可观测。宿主机回归曾出现间歇断言，单项复查通过但根因仍待查。具体记录见[实验日志](LAB_NOTES.md)。
 
@@ -47,7 +47,7 @@ SDK 和工具链由开发环境提供，不包含在仓库中。
 ### 获取与构建
 
 ```powershell
-git clone https://github.com/HudEn5/Override.git
+git clone --branch feat/odometry https://github.com/HudEn5/Override.git
 cd Override
 .\scripts\build.ps1 -Rebuild
 ```
@@ -55,7 +55,7 @@ cd Override
 使用 VS Code 打开仓库根目录，确认 VEX 扩展已识别工程、SDK 和工具链。
 脚本支持 `-SdkPath`、`-ToolchainPath` 指定安装位置；多电脑配置见 [设备与同步说明](DEVICE_SYNC.md)。
 
-默认输出为 `build/Bartmoss.bin`，程序名 **Bartmoss**，下载槽位 **1**。
+默认输出为 `build/Bartmoss.bin`，程序名 **Bartmoss**，下载槽位 **3**。
 通过VEX扩展下载后核对版本（当前`2.2.0-dev.1`），保持静止等待惯导校准完成，再从A/B/X菜单选择模式。
 
 ### 运行一次底盘测试

@@ -14,12 +14,12 @@ void PrintHeading(unsigned int sequence, const drive::heading_info& h) {
   printf("DHD,%u,%.1f,%.2f,%.2f,%.2f,%.1f,%d,%d,%d\n", sequence, h.time_ms, h.angle_deg, h.target_deg,
          h.error_deg, h.correction_mV, h.locked, h.ready, h.active);
 }
-// 独立协议：余量是当前直线段，末两列为已完成/计划转向次数；不复用DCR整程余量。
+// 独立协议：余量是当前直线段，附带进度、入弯实测速度和横向偏差；不复用DCR整程余量。
 void PrintRolling(unsigned int sequence, const drive::rolling_info& r) {
-  printf("DRL,%u,%.1f,%.1f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%u,%u\n", sequence,
+  printf("DRL,%u,%.1f,%.1f,%d,%d,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%.2f,%d,%d,%u,%u,%.1f,%.2f\n", sequence,
          r.time_ms, r.elapsed_ms, r.phase, static_cast<int>(r.state), r.distance_mm, r.segment_remaining_mm,
          r.angle_deg, r.reference_deg, r.error_deg, r.rate_deg_s, r.center_rpm, r.left_target_rpm,
-         r.right_target_rpm, r.left_mV, r.right_mV, r.completed_turns, r.total_turns);
+         r.right_target_rpm, r.left_mV, r.right_mV, r.completed_turns, r.total_turns, r.measured_entry_mm_s, r.lateral_mm);
   PrintVelocity(sequence, r.velocity);
 }
 void PrintMotion(unsigned int sequence, const test_info& test) {
@@ -57,7 +57,7 @@ void PrintMotion(unsigned int sequence, const test_info& test) {
 void DriveTelemetry() {
   unsigned teach_batch = 0, teach_index = 0;
   unsigned reported_route = 0, arm_timeout_run = 0, reported_arm_timeouts = 0;
-  unsigned reported_arm_pulse = 0;
+  unsigned reported_arm_pulse = 0, handoff_run = 0, handoff_step = 0;
   vex::timer teach_poll;
   while (true) {
     if (teach_poll.time(vex::msec) >= 100) {
@@ -106,6 +106,13 @@ void DriveTelemetry() {
           reported_arm_timeouts = a.mechanisms.arm_timeouts;
           printf("DMT,%u,%.1f,%u,%u\n", value.sequence, a.time_ms, a.run, reported_arm_timeouts);
         }
+        const auto& h = a.handoff;
+        if (h.push_step && (a.run != handoff_run || h.push_step != handoff_step)) {
+          printf("DPH,%u,%u,%u,%.1f,%.2f,%.2f,%.2f,%d\n", value.sequence, a.run, h.push_step, h.time_ms,
+                 h.remaining_mm, h.left_rpm, h.right_rpm, h.stopped);
+          handoff_run = a.run;
+          handoff_step = h.push_step;
+        }
         const bool new_terminal = a.finished && a.run != reported_route;
         const auto& lift = info.lift;
         const auto& arm = a.mechanisms.channels[static_cast<int>(mechanism::channel::arm)];
@@ -124,6 +131,14 @@ void DriveTelemetry() {
         if (new_terminal) {
           // 每轮只在原始日志记一次退出原因，沿用现有 LOG 开关与 DRA 格式。
           printf("DRE,%u,%u,%u,%d,%s\n", value.sequence, a.run, a.step, static_cast<int>(a.result), a.status);
+          const auto& fault = a.drive.speed_fault;
+          if (a.motion == autonomous_motion::straight && fault.reason) {
+            const auto& q = fault.quality;
+            // 故障时实际被控制器读取的样本；原始日志每轮最多一条。
+            printf("DSF,%u,%u,%u,%s,%u,%.1f,%u,%u,%u,%u\n", value.sequence, a.run, a.step, fault.reason,
+                   fault.sequence, q.dt_ms, q.left.position_pair_mask, q.right.position_pair_mask,
+                   q.left.jump_mask, q.right.jump_mask);
+          }
           reported_route = a.run;
         }
         test_info motion;

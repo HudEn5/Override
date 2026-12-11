@@ -117,6 +117,9 @@ class startup_mode {
   local_mode Mode() const {
     return mode;
   }
+  bool RollingTest() const {
+    return mode == local_mode::automatic && rolling_test;
+  }
   bool Armed() const {
     return armed;
   }
@@ -131,7 +134,7 @@ class startup_mode {
   }
   void Update(const manual::input& input, bool available, bool field_connected, bool sticks, bool stopped,
               bool auto_ready, bool route_finished, double now) {
-    const bool keys = input.test_start || input.test_cancel || input.toggle || input.test_next;
+    const bool keys = input.test_start || input.test_cancel || input.toggle || input.test_next || input.test_previous;
     if (!available || field_connected || !std::isfinite(now) || now < previous_time) {
       Reset();
       previous_time = std::isfinite(now) ? now : 0;
@@ -144,17 +147,18 @@ class startup_mode {
           release_required = false;
         return;
       }
-      const int count = static_cast<int>(input.test_start) + input.test_cancel + input.toggle + input.test_next;
+      const int count = static_cast<int>(input.test_start) + input.test_cancel + input.toggle + input.test_next + input.test_previous;
       if (count != 1) {
         if (count > 1)
           release_required = true;
         return;
       }
-      if (input.test_start && !auto_ready) {
+      if ((input.test_start || input.test_previous) && !auto_ready) {
         release_required = true;
         return;
       }
-      mode = input.test_start    ? local_mode::automatic
+      rolling_test = input.test_previous;
+      mode = (input.test_start || rolling_test) ? local_mode::automatic
              : input.test_cancel ? local_mode::manual
              : input.test_next   ? local_mode::teach
                                  : local_mode::test;
@@ -224,6 +228,7 @@ class startup_mode {
     return_remaining = 0;
   }
   local_mode mode = local_mode::select;
+  bool rolling_test = false;
   bool armed = false, automatic_issued = false, release_required = true;
   double hold_since = -1, previous_time = 0, finished_since = -1, return_remaining = 0;
 };

@@ -46,6 +46,20 @@ int main() {
   c.UpdateDriveStraight();
   assert(c.Info().state == drive::straight_state::error && std::strcmp(c.Info().status, "SPEED ERR") == 0);
   assert(c.Info().left_mV == 0 && c.Info().right_mV == 0);
+  assert(std::strcmp(c.Info().speed_fault.reason, "STALE") == 0);
+  c.Configure(Config());
+  f = Frame();
+  c.Observe(f, true, 0);
+  assert(c.StartDriveStraight(1400, 600));
+  ++f.velocity.sequence;
+  f.velocity.valid = false;
+  f.quality.right.jump_mask = 4;
+  c.Observe(f, true, 20);
+  c.UpdateDriveStraight();
+  c.CancelDriveStraight();
+  assert(std::strcmp(c.Info().speed_fault.reason, "INVALID") == 0);
+  assert(c.Info().speed_fault.sequence == f.velocity.sequence && c.Info().speed_fault.quality.right.jump_mask == 4);
+  assert(c.Info().left_mV == 0 && c.Info().right_mV == 0);
   for (int fault = 0; fault < 4; ++fault) {
     drive::straight_controller x;
     x.Configure(Config());

@@ -40,6 +40,14 @@ void MissingTimeout() {
   ClawClose(500, 12.0);
 #elif MISSING_ROUTE_TIMEOUT == 15
   ReverseToPoint(100, 100, 100, 100);
+#elif MISSING_ROUTE_TIMEOUT == 17
+  DriveTurnDriveToPose(120, -35, 736, -350, -5, 150, 300, 350);
+#elif MISSING_ROUTE_TIMEOUT == 20
+  DriveTurnDriveToHeadingWithLift(-250, 90, 525, 150, 350, 0, 2000);
+#elif MISSING_ROUTE_TIMEOUT == 19
+  DriveTurnDriveToHeading(-300, 77, 600, 150, 400);
+#elif MISSING_ROUTE_TIMEOUT == 18
+  DriveTurnDriveToPose(893, 265, 77, 100, 400);
 #else
   MoveToWaypoint(100, 100, 100, 100, 10);
 #endif
@@ -114,6 +122,11 @@ int main() {
   Check(Swing(90, drive::pivot_side::left, 100, 100), false);
   Check(DriveTurnDrive(100, 90, 100, turn_mode::stop, 150, 100, 100), false);
   Check(DriveTurnDrive(100, 90, 100, turn_mode::rolling, 150, 100, 100), false);
+  Check(DriveTurnDriveToPose(120, -35, 736, -350, -5, 150, 300, 350, 100), false);
+  Check(DriveTurnDriveToPose(120, -5, 736, -350, -5, 150, 300, 350, 100), false, "ROLL GEOMETRY");
+  Check(DriveTurnDriveToHeading(-300, 77, 600, 150, 400, 100), false);
+  Check(DriveTurnDriveToPose(893, 265, 77, 100, 400, 100), false);
+  Check(DriveTurnDriveToPose(-50, 20, 0, 100, 400, 100), false, "ROLL GEOMETRY");
   Check(PushFor(500, 4, 100), false);
   Check(Wait(500, 100), false);
   Check(MoveToPoint(100, 100, 100, 100, 200), false, "TIMEOUT", true);

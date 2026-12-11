@@ -141,6 +141,7 @@ struct trapezoid_config {
   double minimum_settle_rpm = 15;  // 窗口外回调不再请求 1～4 rpm，避免长时间卡在静摩擦区。
   double braking_delay_ms = 200;   // 制动距离预留响应时间；调试初值，需实车验证。
   double position_tolerance_mm = 5;
+  double push_handoff_mm = 0;  // 规划结束后，允许从目标前方剩余的这段距离交给定时推靠。
   double velocity_tolerance_rpm = 5;
   double settle_ms = 250;
   double timeout_margin_ms = 3000;
@@ -194,6 +195,7 @@ class trapezoid_motion {
         !Positive(config.distance_mm) || !Positive(config.acceleration_rpm_s) ||
         !Positive(config.deceleration_rpm_s) || !Nonnegative(config.position_kP) ||
         !Positive(config.max_position_correction_rpm) || !Positive(config.position_tolerance_mm) ||
+        !Nonnegative(config.push_handoff_mm) || config.push_handoff_mm >= config.distance_mm ||
         !Positive(config.minimum_settle_rpm) ||
         config.minimum_settle_rpm > config.max_position_correction_rpm ||
         !Nonnegative(config.braking_delay_ms) || !Positive(config.velocity_tolerance_rpm) ||
@@ -253,8 +255,10 @@ class trapezoid_motion {
     info.remaining_mm = goal - info.distance_mm;
     if (!std::isfinite(info.distance_mm) || !std::isfinite(info.remaining_mm))
       return Fail("POSITION ERR");
-    const bool near = std::fabs(info.remaining_mm) <= config.position_tolerance_mm;
     const bool reference_done = info.elapsed_ms >= info.duration_ms;
+    const double remaining_forward = goal > 0 ? info.remaining_mm : -info.remaining_mm;
+    const bool handoff = reference_done && remaining_forward >= 0 && remaining_forward <= config.push_handoff_mm;
+    const bool near = std::fabs(info.remaining_mm) <= config.position_tolerance_mm || handoff;
     const bool passed_goal = goal > 0 ? info.remaining_mm < 0 : info.remaining_mm > 0;
     finishing = finishing || reference_done || near || passed_goal;
     const bool settled = reference_done && near &&

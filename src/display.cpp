@@ -95,7 +95,7 @@ void ControllerInfoDisplay() {
           snprintf(lines[0], sizeof(lines[0]), "A:AUTO B:MANUAL");
           snprintf(lines[1], sizeof(lines[1]), "X:TEST UP:TEACH");
           snprintf(lines[2], sizeof(lines[2]), "%s",
-                   info.auto_ready ? "Release keys/choose" : info.auto_status);
+                   info.auto_ready ? "DOWN:ROLL ROUTE" : info.auto_status);
         } else if (!info.controls_armed) {
           snprintf(lines[0], sizeof(lines[0]), "%s SELECTED",
                    info.local_mode == runtime::local_mode::automatic ? "AUTO"
@@ -177,7 +177,7 @@ void ControllerInfoDisplay() {
                          info.claw.elapsed_ms, info.claw.duration_ms, info.claw.status);
     Brain.Screen.printAt(10, 235, true, "%s %s                                  ", Environment(),
                          info.local_selection && info.local_mode == runtime::local_mode::select
-                             ? "A:AUTO B:MANUAL X:TEST UP:TEACH"
+                             ? "A:AUTO B:MANUAL X:TEST UP:TEACH DOWN:ROLL"
                          : info.local_selection && info.local_mode == runtime::local_mode::teach ? "TEACH"
                          : info.autonomous_period ? info.automatic.status
                          : info.test.visible      ? info.test.status

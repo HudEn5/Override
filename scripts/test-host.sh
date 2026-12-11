@@ -57,7 +57,7 @@ run performance tests/performance-test.cpp
 run high-speed-concurrency -pthread -DBARTMOSS_HIGH_SPEED=1 -I tests/sampling-mocks src/runtime-info.cpp tests/runtime-info-test.cpp
 
 # 旧最大参数个数必须报缺少timeout，禁止默默给出默认超时。
-for kind in {0..16}; do
+for kind in {0..20}; do
   if "$compiler" -std=c++11 -fsyntax-only -I include -DMISSING_ROUTE_TIMEOUT="$kind" tests/route-timeout-test.cpp > build/host-tests/missing-timeout.log 2>&1; then
     printf 'Missing timeout unexpectedly compiled: %s\n' "$kind"
     exit 1
@@ -69,7 +69,13 @@ for kind in {0..16}; do
   if [[ "$kind" == 14 ]] && grep -q 'candidate expects 3 arguments, 2 provided' build/host-tests/missing-timeout.log; then
     continue
   fi
+  if [[ "$kind" == 17 ]] && grep -q 'candidate expects 9 arguments, 8 provided' build/host-tests/missing-timeout.log; then
+    continue
+  fi
+  if [[ "$kind" == 18 ]] && grep -q 'candidate expects 6 arguments, 5 provided' build/host-tests/missing-timeout.log; then
+    continue
+  fi
   cat build/host-tests/missing-timeout.log
   exit 1
 done
-printf 'All seventeen route factories reject missing timeout at compile time.\n'
+printf 'All twenty-one route signatures reject missing timeout at compile time.\n'

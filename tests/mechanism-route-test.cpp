@@ -21,6 +21,13 @@ struct simulated : mechanism::controller {
     value.command.stop = manual::stopping::hold;
     return !reject;
   }
+  bool Start(const mechanism::request& request, double timeout, double now) override {
+    if (request.kind == mechanism::operation::lift_angle) {
+      assert(request.target == 0 && timeout == 2000);
+      return Start(0, timeout, now);
+    }
+    return mechanism::controller::Start(request, timeout, now);
+  }
   void Update(double now) override {
     ++updates;
     if (value.state != drive::motion_state::running)
@@ -78,6 +85,8 @@ void autonomous_program::RunRoutine() {
     RunRoute({DriveStraightWithTrigger(-120, 100, 60, channel::claw, 1, 1000, 5000)});
   else if (scenario == 15)
     RunRoute({DriveStraightWithTrigger(120, 100, 120, channel::claw, 1, 1000, 5000)});
+  else if (scenario == 17)
+    RunRoute({DriveTurnDriveToHeadingWithLift(-250, 90, 525, 150, 350, 0, 2000, 10000)}, pace::sprint);
   else if (scenario == 16)
     RunRoute({DriveStraightWithTrigger(120, 100, 120, channel::claw, 1, 1000, 5000)});
   else
@@ -101,7 +110,12 @@ struct fixture {
     s.right_forward = s.left_reverse = s.right_reverse = s.left_forward;
     drive::turn_config t;
     t.left_forward = t.right_forward = t.left_reverse = t.right_reverse = s.left_forward;
-    program.Configure(s, t);
+    if (scenario == 17) {
+      program.Configure(config::AutoStraightControl(s), config::AutoTurnControl(t),
+                        config::RouteCornerControl(drive::corner_config()));
+      frame.heading_deg = 203.67;
+    } else
+      program.Configure(s, t);
     frame.motors_online = frame.inertial_ready = frame.position.valid = frame.velocity.valid = frame.stopped =
         true;
     piston.voltage = 0;
@@ -125,12 +139,22 @@ struct fixture {
     frame.velocity.left_rpm = left;
     frame.velocity.right_rpm = right;
     frame.stopped = std::fabs(left) < 5 && std::fabs(right) < 5;
+    const int old_arm_starts = arm.starts;
     const int old_starts = claw.starts;
     program.Update(permitted, frame, now);
     output = manual::output();
     output.left_mV = program.Info().left_mV;
     output.right_mV = program.Info().right_mV;
     program.ApplyMechanisms(output);
+    if (scenario == 17 && program.Info().active) {
+      const auto& rolling = program.Info().rolling;
+      if (rolling.phase == 1) assert(arm.starts == 0);
+      if (rolling.phase == 2 || rolling.phase == 3) assert(arm.starts == 1);
+      if (arm.starts > old_arm_starts) {
+        assert(rolling.phase == 2 && rolling.distance_mm <= -250 && rolling.measured_entry_mm_s < 0);
+        assert(program.Info().mechanisms.channels[0].started_ms == now);
+      }
+    }
     if (old_starts == 0 && claw.starts) {
       trigger_seen = true;
       assert(std::fabs(program.Info().drive.motion.distance_mm) >= 59 || scenario == 7);
@@ -146,6 +170,17 @@ struct fixture {
   }
 };
 int main() {
+  scenario = 17;
+  fixture bin;
+  bin.Run();
+  assert(bin.program.Info().result == route_result::done && bin.arm.starts == 1 && bin.overlapped);
+  fixture before_turn;
+  before_turn.Step();
+  before_turn.Step(false);
+  assert(before_turn.program.Info().result == route_result::cancelled && before_turn.arm.starts == 0);
+  fixture unbound(false);
+  unbound.Step();
+  assert(unbound.program.Info().result == route_result::error && !unbound.output.left_mV && !unbound.output.right_mV);
   for (double duration : {100., 2400.}) {
     scenario = 0;
     fixture f;

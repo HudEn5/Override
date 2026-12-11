@@ -45,7 +45,13 @@ struct feedback {
   motor_feedback right[4];
 };
 
+// 每一位对应本侧一台电机；位移异常与 SDK 转速异常分开记录。
+struct encoder_quality {
+  unsigned position_pair_mask = 0;  // 前后两帧都能读到位置。
+  unsigned jump_mask = 0;           // 该电机差分转速非有限或超过量程。
+};
 struct side_sample {
+  encoder_quality encoder;
   bool velocity_valid = false;
   unsigned int online_mask = 0;
   double raw_rpm[4] = {};
@@ -65,20 +71,21 @@ class velocity_sampler {
     side_sample result;
     const double dt = (time_ms - previous_time) / 1000.0;
     const bool interval_valid = std::isfinite(time_ms) && time_ms >= 0 && dt > 0 && dt <= 0.2;
-    bool positions_valid = true;
+    unsigned position_mask = 0;
     double encoder_raw[4] = {};
-    bool encoder_valid = interval_valid && previous_positions_valid;
     for (int i = 0; i < 4; ++i) {
-      positions_valid = positions_valid && motors[i].online && motors[i].position_valid &&
-                        std::isfinite(motors[i].position_deg);
-      if (encoder_valid) {
+      const unsigned bit = 1u << i;
+      if (motors[i].online && motors[i].position_valid && std::isfinite(motors[i].position_deg))
+        position_mask |= bit;
+      if (interval_valid && (position_mask & previous_position_mask & bit)) {
         encoder_raw[i] = (motors[i].position_deg - previous_positions[i]) / (6.0 * dt);
         if (!std::isfinite(encoder_raw[i]) || std::fabs(encoder_raw[i]) > RPM_LIMIT)
-          encoder_valid = false;
+          result.encoder.jump_mask |= bit;
       }
     }
-    encoder_valid = encoder_valid && positions_valid;
-    previous_positions_valid = positions_valid && std::isfinite(time_ms) && time_ms >= 0;
+    result.encoder.position_pair_mask = previous_position_mask & position_mask;
+    const bool encoder_valid = interval_valid && result.encoder.position_pair_mask == 15 && !result.encoder.jump_mask;
+    previous_position_mask = std::isfinite(time_ms) && time_ms >= 0 ? position_mask : 0;
     for (int i = 0; i < 4; ++i)
       previous_positions[i] = motors[i].position_deg;
     if (encoder_valid) {
@@ -143,7 +150,8 @@ class velocity_sampler {
   bool initialized = false;
   double previous_time = 0.0;
   double filtered_rpm = 0.0;
-  bool previous_positions_valid = false, encoder_initialized = false;
+  unsigned previous_position_mask = 0;
+  bool encoder_initialized = false;
   double previous_positions[4] = {};
   double encoder_filtered_rpm = 0;
 };

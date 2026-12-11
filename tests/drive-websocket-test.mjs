@@ -217,7 +217,7 @@ assert.equal(poseParser.poses, 3); assert.equal(poseParser.malformed, 6);
 console.log('Pose protocol passed: fragmented WAIT/OK/RESET, signed coordinates, invalid flags and truncated rows.');
 
 // 新移动转向与旧圆角分别记录；旧DCR的字段数/余量含义保留。
-assert.equal(ROLLING_HEADER.split(',').length, 18);
+assert.equal(ROLLING_HEADER.split(',').length, 20);
 const rollingRows = [];
 const rollingParser = new DriveLines(...Array(13).fill(() => {}), row => rollingRows.push(row));
 const rolling = [...corner, '2', '4'];
@@ -249,3 +249,6 @@ assert.equal(rollingParser.malformed, 8);
 const tooManyTurns = [...rolling.slice(0, 16), '0', '17'];
 rollingParser.push(`DRL,${tooManyTurns.join(',')}\n`);
 assert.equal(rollingParser.malformed, 9);
+const measured = [...rolling, '318.5', '-2.45'];
+rollingParser.push(`DRL,${measured.join(',')}\n`);
+assert.deepEqual(rollingRows[rollingRows.length - 1], measured);

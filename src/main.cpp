@@ -104,6 +104,9 @@ int main() {
     frame.inertial_ready = inertial == hardware::InertialState::ready;
     frame.heading_deg = heading;
     frame.position.valid = hardware::ReadDrivePosition(frame.position.left_deg, frame.position.right_deg);
+    frame.quality.dt_ms = speed.dt_ms;
+    frame.quality.left = speed.left.encoder;
+    frame.quality.right = speed.right.encoder;
     frame.velocity.sequence = speed.sequence;
     frame.velocity.time_ms = speed.time_ms;
 #if BARTMOSS_CALIBRATION
@@ -211,7 +214,11 @@ int main() {
     ArmController.Observe(mechanism_frame, execute_route, now);
     ClawController.Observe(mechanism_frame.claw_online, execute_route, now);
     Autonomous.ObservePose(Odometry.Info());
+#if BARTMOSS_CALIBRATION
     Autonomous.Update(execute_route, frame, now);
+#else
+    Autonomous.Update(execute_route, frame, now, !connected && Selection.RollingTest());
+#endif
     // 后台机构与底盘共用主循环写入点；取消时仅移交停止方式，不覆盖新的手控指令。
     if (execute_route || route_had_control)
       Autonomous.ApplyMechanisms(output, !execute_route);

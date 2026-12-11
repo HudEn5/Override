@@ -7,12 +7,21 @@
 static double entry_mm_s = 150;
 static bool followup = false;
 static int route_mode = 0;
+static double start_x = -62, start_y = 82;
 static double turn_deg = 90;
 static bool corrupt_owner = false;
 static int invalid_leg = 0;
 void autonomous_program::RunRoutine() {
   using namespace route;
-  if (route_mode == 11 || route_mode == 12)
+  if (route_mode == 17)
+    RunRoute({DriveTurnDriveToHeading(-300, 77, 600, 150, 400, 10000)}, pace::sprint);
+  else if (route_mode == 16)
+    RunRoute({DriveTurnDriveToPose(893, 265, 77, 100, 400, 10000)}, pace::sprint);
+  else if (route_mode == 15)
+    RunRoute({DriveTurnDriveToPose(120, -35, 736, -350, -5, 150, 300, 350, 13000)}, pace::sprint);
+  else if (route_mode == 14)
+    RunRoute({DriveTurnDrive(565.3, 30, 270, turn_mode::rolling, 300, 350, 13000)}, pace::sprint);
+  else if (route_mode == 11 || route_mode == 12)
     RunRoute({DriveTurnDrive(100, 30, 100, turn_mode::rolling, 100, 100, route_mode == 12 ? 100 : 100000),
               DriveTurnDrive(0, -30, 100, turn_mode::rolling, 100, 100, 100)});
   else if (route_mode == 13)
@@ -101,14 +110,26 @@ void Run(double response, double right_response, int fault = 0) {
   c.pid.max_integral_mV = 1200;
   c.angle_tolerance_deg = 1.5;
   c.rate_tolerance_deg_s = 4;
-  c.settle_ms = 0;
+  c.settle_ms = route_mode == 14 ? 250 : 0;
   c.timeout_ms = 30000;
   autonomous_program p;
   p.Configure(s, t, config::RouteCornerControl(c));
   drive::straight_feedback f;
   f.position.valid = f.velocity.valid = f.motors_online = f.inertial_ready = f.stopped = true;
-  p.Update(true, f, 0);
   double l = 0, r = 0, x = 0, y = 0, lo_x = 0, hi_x = 0, lo_y = 0, hi_y = 0;
+  drive::pose pose;
+  const bool anchored = route_mode == 15 || route_mode == 16;
+  if (anchored) {
+    x = pose.x_mm = start_x;
+    y = pose.y_mm = start_y;
+    pose.heading_deg = turn_deg;
+    pose.valid = true;
+    p.ObservePose(pose);
+  }
+  if (route_mode == 17) f.heading_deg = turn_deg;
+  bool crossed_while_turning = false;
+  double previous_center = 0;
+  p.Update(true, f, 0, route_mode == 14);
   int previous = 0, turns = 0, exits = 0;
   bool joined_distance_checked = false;
   for (int tick = 1; tick < 5000 && p.Info().active; ++tick) {
@@ -118,8 +139,9 @@ void Run(double response, double right_response, int fault = 0) {
     r += (motor(v.right_mV) - r) * right_response;
     const double dh = (r - l) * 6 * 69.85 / 1.2 / 325 / 2 * .02;
     const double ds = (l + r) / 2 * 3.141592653589793 * 69.85 / (60 * 1.2) * .02;
-    x += ds * std::cos((f.heading_deg + dh / 2) * 3.141592653589793 / 180);
-    y += ds * std::sin((f.heading_deg + dh / 2) * 3.141592653589793 / 180);
+    const double mid = (f.heading_deg + (anchored ? turn_deg : 0) + dh / 2) * 3.141592653589793 / 180;
+    x += ds * std::cos(mid);
+    y += ds * std::sin(mid);
     lo_x = std::min(lo_x, x);
     hi_x = std::max(hi_x, x);
     lo_y = std::min(lo_y, y);
@@ -162,7 +184,14 @@ void Run(double response, double right_response, int fault = 0) {
       p.CancelRoutine();
       break;
     }
-    p.Update(!(fault == 2 && tick >= 70), f, tick * 20);
+    if (anchored) {
+      pose.x_mm = x;
+      pose.y_mm = y;
+      pose.heading_deg = f.heading_deg + turn_deg;
+      pose.time_ms = tick * 20;
+      p.ObservePose(pose);
+    }
+    p.Update(!(fault == 2 && tick >= 70), f, tick * 20, route_mode == 14);
     const auto& info = p.Info().rolling;
     assert(p.Info().corner.state != drive::corner_state::running ||
            p.Info().motion == autonomous_motion::corner);
@@ -184,21 +213,59 @@ void Run(double response, double right_response, int fault = 0) {
         info.state == drive::rolling_state::running)
       assert((f.velocity.left_rpm + f.velocity.right_rpm) / 2 > 1);
     if (previous != 2 && info.phase == 2) {
+      if (route_mode == 15 && turns == 0) assert(info.distance_mm >= 120);
       ++turns;
-      assert(info.center_rpm > 0);
+      if (route_mode == 17) {
+        assert(info.distance_mm <= -300 && info.measured_entry_mm_s < 0);
+        assert(std::fabs(info.measured_entry_mm_s) <= 150 * 1.15);
+      } else
+        assert(info.center_rpm > 0);
     }
     if (previous == 2 && info.phase == 3) {
       ++exits;
       assert(info.center_rpm > 0);
     }
-    if (info.phase == 2 && info.state == drive::rolling_state::running)
-      assert(info.center_rpm > 0 && (info.distance_mm <= 5 || !f.stopped));
+    if (info.phase == 2 && info.state == drive::rolling_state::running) {
+      if (route_mode == 17) {
+        const double actual_center = (l + r) / 2;
+        if (previous_center <= 0 && actual_center > 0 && r < l && !f.stopped)
+          crossed_while_turning = true;
+      } else
+        assert(info.center_rpm > 0 && (info.distance_mm <= 5 || !f.stopped));
+    }
+    previous_center = (l + r) / 2;
     previous = info.phase;
   }
   std::printf(
       "Rolling route%d lag%.2f/%.2f fault%d: %s turns%d exits%d t%.0f pose(%.1f,%.1f,%.2f) size%.1f/%.1f\n",
       route_mode, response, right_response, fault, p.Info().status, turns, exits, p.Info().time_ms, x, y,
-      f.heading_deg, hi_x - lo_x, hi_y - lo_y);
+      anchored ? pose.heading_deg : f.heading_deg, hi_x - lo_x, hi_y - lo_y);
+  if (route_mode == 17) {
+    const double rad = 3.141592653589793 / 180;
+    const double target_x = -300 * std::cos(turn_deg * rad) + 600 * std::cos(77 * rad);
+    const double target_y = -300 * std::sin(turn_deg * rad) + 600 * std::sin(77 * rad);
+    assert(p.Info().result == route_result::done && turns == 1 && exits == 1 && crossed_while_turning);
+    assert(std::hypot(x - target_x, y - target_y) <= 5 && std::fabs(f.heading_deg - 77) <= 1.5);
+    return;
+  }
+  if (route_mode == 16) {
+    assert(p.Info().result == route_result::done && turns == 1 && exits == 1);
+    assert(std::hypot(x - 893, y - 265) <= 5 && std::fabs(pose.heading_deg - 77) <= 1.5);
+    return;
+  }
+  if (route_mode == 15) {
+    assert(p.Info().result == route_result::done && turns == 2 && exits == 2);
+    assert(std::hypot(x - 736, y + 350) <= 5 && std::fabs(pose.heading_deg + 5) <= 1.5);
+    return;
+  }
+  if (route_mode == 14) {
+    assert(p.Info().result == route_result::done && turns == 1 && exits == 1);
+    assert(p.Info().time_ms < 2580);
+    assert(p.Info().rolling.measured_entry_mm_s > 0 && p.Info().rolling.measured_entry_mm_s <= 345.001);
+    assert(std::hypot(x - 799.13, y - 135.) <= 5.);
+    assert(std::fabs(f.heading_deg - 30.) <= 1.5 && f.stopped);
+    return;
+  }
   if ((!fault || fault == 8 || fault == 10) && route_mode != 8 && route_mode < 11) {
     assert(p.Info().result == route_result::done);
     const unsigned expected = route_mode == 9                      ? 16
@@ -253,6 +320,36 @@ void Run(double response, double right_response, int fault = 0) {
     assert(std::strcmp(p.Info().status, "CONTROL OWNER") == 0);
 }
 int main() {
+  route_mode = 17;
+  for (double h : {114., 115., 116.}) {
+    turn_deg = h;
+    for (double left : {.12, .25})
+      for (double right : {.12, .25})
+        Run(left, right);
+  }
+  route_mode = 15;
+  for (double h : {-44.6, -43.5, -42.9}) {
+    turn_deg = h;
+    for (double left : {.12, .25})
+      for (double right : {.12, .25})
+        Run(left, right);
+  }
+  route_mode = 16;
+  const double pickup_starts[][3] = {{759, -312, 115}, {758, -322, 114.8}, {757, -307, 115.6}};
+  for (const auto& start : pickup_starts) {
+    start_x = start[0];
+    start_y = start[1];
+    turn_deg = start[2];
+    for (double left : {.12, .25})
+      for (double right : {.12, .25})
+        Run(left, right);
+  }
+  turn_deg = 90;
+  route_mode = 14;
+  for (double left : {.12, .18, .25, .35})
+    for (double right : {.12, .18, .25, .35})
+      Run(left, right);
+  route_mode = 0;
   for (double speed : {150., 200.}) {
     entry_mm_s = speed;
     for (double a : {.12, .25})

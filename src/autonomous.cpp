@@ -1,6 +1,6 @@
 #include "autonomous.h"
 
-void autonomous_program::Update(bool permitted, const drive::straight_feedback& feedback, double now) {
+void autonomous_program::Update(bool permitted, const drive::straight_feedback& feedback, double now, bool rolling_test) {
   // 停车已经撤掉所有输出。持续使能时保留首次终态，直到下一次重新使能。
   if (permitted && previously_permitted && info.finished)
     return;
@@ -27,6 +27,7 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
     return;
   }
   if (!previously_permitted) {
+    test_rolling_in_route = rolling_test;
     route_pace = route::pace::normal;
     Mechanisms.Reset(now);
     trigger_pending = false;
@@ -40,10 +41,12 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
     info.finished = false;
     info.step = 0;
     ++info.run;
+    info.handoff = push_handoff_info();
     info.elapsed_ms = route_started_at = -1;
     point_stage = point_phase::idle;
     route_step_started = false;
     rolling_span = 1;
+    rolling_to_pose = false;
     info.waiting = false;
     info.result = route_result::running;
     waiting_ready = true;
@@ -64,7 +67,7 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
     waiting_ready = false;
     route_started_at = now;
   }
-  if (point_stage != point_phase::idle && !PointPoseReady()) {
+  if ((point_stage != point_phase::idle || rolling_to_pose) && !PointPoseReady()) {
     FinishRoutine("POSE ERROR");
     Publish();
     return;
@@ -111,6 +114,8 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
     FinishRoutine("EMPTY", route_result::done);
     return;
   }
+  // 仅从本周期刚结束的直行传给紧随其后的推靠，后续周期不继承入速许可。
+  double push_entry_rpm = 0;
   while (info.active && info.step < commands.size()) {
     const auto& command = *(commands.begin() + info.step);
     if (!route_step_started) {
@@ -150,6 +155,7 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
             return;
           }
           trigger_command = command;
+          trigger_command.mechanism_request.preset = command.preset;
           trigger_pending = true;
           started = StartDriveStraight(command.distance_mm, command.maximum_rpm);
           if (started && !FireMechanismTrigger())
@@ -188,8 +194,47 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
             started = StartRollingPath(legs, rolling_span);
           }
           break;
+        case route::action::rolling_to_heading: {
+          const bool lift_at_turn = command.mechanism_request.kind == mechanism::operation::lift_angle;
+          if (lift_at_turn && (!std::isfinite(command.mechanism_request.target) ||
+                               !std::isfinite(command.mechanism_timeout_ms) || command.mechanism_timeout_ms <= 0 ||
+                               !Mechanisms.Available(mechanism::channel::arm))) {
+            FinishRoutine("MECH TRIGGER CONFIG");
+            return;
+          }
+          drive::rolling_leg leg;
+          leg.before_mm = command.before_mm;
+          leg.angle_deg = std::remainder(std::remainder(command.angle_deg, 360.) -
+                                         std::remainder(frame.heading_deg, 360.), 360.);
+          if (leg.angle_deg == -180.) leg.angle_deg = 180.;
+          leg.after_mm = command.after_mm;
+          leg.entry_mm_s = command.entry_speed_mm_s;
+          leg.maximum_rpm = command.maximum_rpm;
+          leg.timeout_ms = command.timeout_ms;
+          info.motion = autonomous_motion::rolling;
+          started = Rolling.StartPath(&leg, 1, true, true);
+          if (started && lift_at_turn) {
+            trigger_command = command;
+            trigger_pending = true;
+          }
+          break;
+        }
+        case route::action::rolling_to_pose:
+          started = StartRollingToPose(command);
+          break;
         case route::action::straight:
-          started = StartDriveStraight(command.distance_mm, command.maximum_rpm);
+          if (command.push_handoff_mm != 0 || command.push_entry_limit_rpm != 0) {
+            const auto* next = commands.begin() + info.step + 1;
+            if (next == commands.end() || next->kind != route::action::push ||
+                !(command.distance_mm * next->volts > 0) || !(command.push_handoff_mm > 0) ||
+                !(command.push_handoff_mm < std::fabs(command.distance_mm)) ||
+                !(command.push_entry_limit_rpm >= 0 && command.push_entry_limit_rpm <= command.maximum_rpm)) {
+              FinishRoutine("ROUTE CONFIG");
+              return;
+            }
+          }
+          started = StartDriveStraight(command.distance_mm, command.maximum_rpm,
+                                       command.push_entry_limit_rpm > 0 ? 0 : command.push_handoff_mm);
           break;
         case route::action::turn:
           started = StartTurnRelative(command.angle_deg, command.maximum_rpm);
@@ -212,7 +257,20 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
           started = Turning.StartSwingRelative(command.angle_deg, command.maximum_rpm, command.fixed_side);
           break;
         case route::action::push:
-          started = StartPushFor(command.duration_ms, command.volts);
+          started = StartPushFor(command.duration_ms, command.volts, push_entry_rpm);
+          if (started && info.step > 0) {
+            const auto& previous = commands.begin()[info.step - 1];
+            if (previous.kind == route::action::straight && previous.push_handoff_mm > 0) {
+              auto& h = info.handoff;
+              h.push_step = info.step;
+              h.time_ms = route_time;
+              h.remaining_mm = Chassis.Info().motion.remaining_mm;
+              h.left_rpm = frame.velocity.left_rpm;
+              h.right_rpm = frame.velocity.right_rpm;
+              h.stopped = frame.stopped;
+            }
+          }
+          push_entry_rpm = 0;
           break;
         case route::action::wait:
           if (!std::isfinite(command.duration_ms) || command.duration_ms < 0) {
@@ -251,6 +309,18 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
     } else {
       info.status = ActiveStatus();
       done = ActiveState() == drive::motion_state::done;
+      if (command.kind == route::action::straight && command.push_entry_limit_rpm > 0) {
+        const auto& motion = Chassis.Info().motion;
+        const double remaining = command.distance_mm > 0 ? motion.remaining_mm : -motion.remaining_mm;
+        if (motion.running && remaining >= 0 && remaining <= command.push_handoff_mm &&
+            Pushing.EntrySpeedReady((commands.begin() + info.step + 1)->volts, command.push_entry_limit_rpm)) {
+          push_entry_rpm = command.push_entry_limit_rpm;
+          done = true;
+        } else {
+          done = done && frame.stopped;
+        }
+      } else if (command.kind == route::action::straight && command.push_handoff_mm > 0)
+        done = done && frame.stopped;
     }
     // 组合阶段不重置总计时；rolling块内由执行器逐命令计时。
     const bool rolling =
@@ -314,6 +384,20 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
     }
     if (!done)
       return;
+    if (push_entry_rpm > 0)
+      Chassis.CancelDriveStraight();  // 仅释放直行控制器；本周期最终输出由下一步推靠发布。
+    if (command.kind == route::action::rolling_to_pose) {
+      rolling_to_pose = false;
+      if (std::fabs(std::remainder(command.angle_deg - position.heading_deg, 360.)) > Rolling.HeadingTolerance()) {
+        FinishRoutine("END HEADING");
+        return;
+      }
+      if (std::hypot(command.x_mm - position.x_mm, command.y_mm - position.y_mm) >
+          point_settings.position_tolerance_mm) {
+        FinishRoutine("END POINT");
+        return;
+      }
+    }
     info.step +=
         command.kind == route::action::drive_turn_drive && command.transition == route::turn_mode::rolling
             ? rolling_span
@@ -335,12 +419,17 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
 bool autonomous_program::FireMechanismTrigger() {
   if (!trigger_pending)
     return true;
-  // 本段到位窗口也视为到达末端触发点，避免500mm请求在497.5mm完成却漏触发。
-  if (std::fabs(Chassis.Info().motion.distance_mm) < trigger_command.trigger_mm &&
-      Chassis.Info().state != drive::motion_state::done)
+  if (trigger_command.kind == route::action::rolling_to_heading) {
+    // 执行器按首段轴向实测距离和入弯轮速切换，直接复用同一个入弯时刻。
+    if (Rolling.Info().phase != 2)
+      return true;
+  } else if (std::fabs(Chassis.Info().motion.distance_mm) < trigger_command.trigger_mm &&
+             Chassis.Info().state != drive::motion_state::done) {
+    // 独立直行到位窗口也算抵达末端触发点。
     return true;
+  }
   trigger_pending = false;
-  if (!Mechanisms.Start(trigger_command.mechanism_channel, trigger_command.preset,
+  if (!Mechanisms.Start(trigger_command.mechanism_channel, trigger_command.mechanism_request,
                         trigger_command.mechanism_timeout_ms, route_time)) {
     FinishRoutine(Mechanisms.Info().fault);
     return false;
@@ -446,6 +535,60 @@ bool autonomous_program::PointPoseReady() const {
          std::isfinite(position.time_ms) && position.time_ms >= 0 && route_time >= position.time_ms &&
          route_time - position.time_ms <= point_settings.pose_stale_ms;
 }
+bool autonomous_program::StartRollingToPose(const route::command& c) {
+  if (!PointPoseReady()) {
+    FinishRoutine("POSE ERROR");
+    return false;
+  }
+  constexpr double rad = 3.14159265358979323846 / 180;
+  const double h = position.heading_deg * rad, via = c.via_heading_deg * rad, end = c.angle_deg * rad;
+  const double dx = c.x_mm - position.x_mm - c.before_mm * std::cos(h);
+  const double dy = c.y_mm - position.y_mm - c.before_mm * std::sin(h);
+  if (c.single_turn_to_pose) {
+    drive::rolling_leg leg;
+    leg.angle_deg = std::remainder(c.angle_deg - position.heading_deg, 360.);
+    leg.after_mm = dx * std::cos(end) + dy * std::sin(end);
+    const double lateral = dx * std::sin(end) - dy * std::cos(end);
+    if (!std::isfinite(leg.after_mm) || leg.after_mm <= point_settings.position_tolerance_mm ||
+        !std::isfinite(lateral)) {
+      FinishRoutine("ROLL GEOMETRY");
+      return false;
+    }
+    leg.entry_mm_s = c.entry_speed_mm_s;
+    leg.maximum_rpm = c.maximum_rpm;
+    leg.timeout_ms = c.timeout_ms;
+    info.motion = autonomous_motion::rolling;
+    rolling_to_pose = Rolling.StartPath(&leg, 1, true, true, lateral);
+    return rolling_to_pose;
+  }
+  // 从第一顶点到终点的向量，由中间直线和出口直线两条有向线段相加。
+  const double det = std::sin(end - via);
+  if (!std::isfinite(det) || std::fabs(det) < 1e-4) {
+    FinishRoutine("ROLL GEOMETRY");
+    return false;
+  }
+  drive::rolling_leg legs[2];
+  legs[0].before_mm = c.before_mm;
+  legs[0].angle_deg = std::remainder(c.via_heading_deg - position.heading_deg, 360.);
+  legs[0].after_mm = (dx * std::sin(end) - dy * std::cos(end)) / det;
+  legs[1].angle_deg = std::remainder(c.angle_deg - c.via_heading_deg, 360.);
+  legs[1].after_mm = (dy * std::cos(via) - dx * std::sin(via)) / det;
+  legs[0].entry_mm_s = c.first_entry_mm_s;
+  legs[1].entry_mm_s = c.entry_speed_mm_s;
+  for (auto& leg : legs) {
+    leg.maximum_rpm = c.maximum_rpm;
+    leg.timeout_ms = c.timeout_ms;
+  }
+  if (!std::isfinite(legs[0].after_mm) || legs[0].after_mm < 0 ||
+      !std::isfinite(legs[1].after_mm) || legs[1].after_mm <= point_settings.position_tolerance_mm) {
+    FinishRoutine("ROLL GEOMETRY");
+    return false;
+  }
+  info.motion = autonomous_motion::rolling;
+  rolling_to_pose = Rolling.StartPath(legs, 2, true, true);
+  return rolling_to_pose;
+}
+
 bool autonomous_program::StartPoint(const route::command& command) {
   if (!PointPoseReady()) {
     FinishRoutine("POSE ERROR");

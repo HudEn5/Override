@@ -51,7 +51,17 @@ class push_controller {
       have_sample = true;
     }
   }
-  bool StartPushFor(double duration_ms, double volts, bool count_stop_during_push = false) {
+  bool EntrySpeedReady(double volts, double moving_limit_rpm) const {
+    const double left = frame.velocity.left_rpm, right = frame.velocity.right_rpm;
+    if (frame.stopped && std::fabs(left) <= config.wheel_tolerance_rpm &&
+        std::fabs(right) <= config.wheel_tolerance_rpm)
+      return true;
+    const double direction = volts > 0 ? 1 : -1;
+    return moving_limit_rpm > 0 && direction * left >= 0 && direction * right >= 0 &&
+           std::max(std::fabs(left), std::fabs(right)) <= moving_limit_rpm;
+  }
+  bool StartPushFor(double duration_ms, double volts, bool count_stop_during_push = false,
+                    double moving_limit_rpm = 0) {
     if (info.state == push_state::running)
       return false;
     if (!Positive(config.maximum_duration_ms) || !Positive(config.stale_ms) ||
@@ -62,8 +72,9 @@ class push_controller {
       return Fail("PUSH CONFIG");
     if (!Check())
       return false;
-    if (!frame.stopped || std::fabs(frame.velocity.left_rpm) > config.wheel_tolerance_rpm ||
-        std::fabs(frame.velocity.right_rpm) > config.wheel_tolerance_rpm)
+    if (!Nonnegative(moving_limit_rpm) || moving_limit_rpm > 600)
+      return Fail("PUSH CONFIG");
+    if (!EntrySpeedReady(volts, moving_limit_rpm))
       return Fail("MOVING");
     info = push_info();
     info.duration_ms = duration_ms;
@@ -189,7 +200,9 @@ enum class action {
   drive_turn_drive,
   mechanism_start,
   mechanism_wait,
-  straight_trigger
+  straight_trigger,
+  rolling_to_pose,
+  rolling_to_heading
 };
 enum class turn_mode { stop, rolling };
 enum class pace { normal, sprint };
@@ -200,9 +213,13 @@ struct command {
   double distance_mm = 0, angle_deg = 0, before_mm = 0, after_mm = 0;
   double x_mm = 0, y_mm = 0, duration_ms = 0, volts = DEFAULT_PUSH_VOLTS;
   double point_exit_tolerance_mm = 0;  // 直行完成后的点位验收半径，0 沿用默认值。
+  double push_handoff_mm = 0;  // 本段直行接下一步同向推靠时可用的提前交接距离。
+  double push_entry_limit_rpm = 0;  // 0 要求停稳；正值允许两侧以此上限同向进入推靠。
   bool reverse_point = false;  // 倒车到点时，先将车尾对准目标。
   double maximum_rpm = DEFAULT_DRIVE_RPM, turn_rpm = DEFAULT_TURN_RPM;
   double entry_speed_mm_s = 200;
+  double via_heading_deg = 0, first_entry_mm_s = 0;
+  bool single_turn_to_pose = false;
   turn_mode transition = turn_mode::stop;
   drive::pivot_side fixed_side = drive::pivot_side::none;
   mechanism::channel mechanism_channel = mechanism::channel::arm;
@@ -330,6 +347,53 @@ inline command DriveTurnDrive(double before_mm, double angle_deg, double after_m
   result.maximum_rpm = maximum_rpm;
   return result;
 }
+// 首段允许倒车，走完指定距离后边换向边转到绝对航向，再沿该方向前进。
+inline command DriveTurnDriveToHeading(double before_mm, double heading_deg, double after_mm,
+                                       double entry_mm_s, double maximum_rpm, double timeout_ms) {
+  command result(action::rolling_to_heading, timeout_ms);
+  result.before_mm = before_mm;
+  result.angle_deg = heading_deg;
+  result.after_mm = after_mm;
+  result.entry_speed_mm_s = entry_mm_s;
+  result.maximum_rpm = maximum_rpm;
+  return result;
+}
+// 首段走完并进入转向的当拍发起抬臂动作，机构和底盘各自计时。
+inline command DriveTurnDriveToHeadingWithLift(double before_mm, double heading_deg, double after_mm,
+                                               double entry_mm_s, double maximum_rpm, double lift_deg,
+                                               double lift_timeout_ms, double timeout_ms) {
+  auto result = DriveTurnDriveToHeading(before_mm, heading_deg, after_mm, entry_mm_s, maximum_rpm, timeout_ms);
+  result.mechanism_request = LiftTo(lift_deg, lift_timeout_ms).mechanism_request;
+  result.mechanism_timeout_ms = lift_timeout_ms;
+  return result;
+}
+// 先直行翻钩，再按中间绝对航向和最终位姿组成两个连续弯。两弯共用一个总预算。
+inline command DriveTurnDriveToPose(double before_mm, double via_heading_deg, double x_mm, double y_mm,
+                                    double final_heading_deg, double first_entry_mm_s, double entry_mm_s,
+                                    double maximum_rpm, double timeout_ms) {
+  command result(action::rolling_to_pose, timeout_ms);
+  result.before_mm = before_mm;
+  result.via_heading_deg = via_heading_deg;
+  result.x_mm = x_mm;
+  result.y_mm = y_mm;
+  result.angle_deg = final_heading_deg;
+  result.first_entry_mm_s = first_entry_mm_s;
+  result.entry_speed_mm_s = entry_mm_s;
+  result.maximum_rpm = maximum_rpm;
+  return result;
+}
+// 从静止起步直接走一个移动弯，按目标点和绝对出口朝向接入末段直线。
+inline command DriveTurnDriveToPose(double x_mm, double y_mm, double final_heading_deg,
+                                    double entry_mm_s, double maximum_rpm, double timeout_ms) {
+  command result(action::rolling_to_pose, timeout_ms);
+  result.single_turn_to_pose = true;
+  result.x_mm = x_mm;
+  result.y_mm = y_mm;
+  result.angle_deg = final_heading_deg;
+  result.entry_speed_mm_s = entry_mm_s;
+  result.maximum_rpm = maximum_rpm;
+  return result;
+}
 inline command PushFor(double milliseconds, double volts, double timeout_ms) {
   command result(action::push, timeout_ms);
   result.duration_ms = milliseconds;
@@ -344,7 +408,14 @@ enum class point_phase { idle, facing, driving };
 // 既有遥测编号保持；rolling=5独立于旧圆角corner=3。
 enum class autonomous_motion { none, straight, turn, corner, push, rolling };
 
+// 记录直行切入推靠时的同一拍数据，供低频回传读取。
+struct push_handoff_info {
+  unsigned push_step = 0;
+  double time_ms = 0, remaining_mm = 0, left_rpm = 0, right_rpm = 0;
+  bool stopped = false;
+};
 struct autonomous_info {
+  push_handoff_info handoff;
   mechanism::info mechanisms;
   bool active = false;
   bool finished = false;
@@ -390,7 +461,7 @@ class autonomous_program {
     Cornering.Configure(corner);
     Rolling.Configure(value, turn, corner);
   }
-  void Update(bool permitted, const drive::straight_feedback& feedback, double now);
+  void Update(bool permitted, const drive::straight_feedback& feedback, double now, bool rolling_test = false);
   bool BindMechanism(mechanism::channel channel, mechanism::controller& adapter) {
     return !info.active && Mechanisms.Bind(channel, adapter);
   }
@@ -407,12 +478,14 @@ class autonomous_program {
     if (info.active)
       FinishRoutine("CANCEL", route_result::cancelled);
   }
-  bool StartDriveStraight(double distance_mm, double maximum_rpm) {
+  bool StartDriveStraight(double distance_mm, double maximum_rpm, double push_handoff_mm = 0) {
     if (!info.active || Busy())
       return false;
     info.motion = autonomous_motion::straight;
-    Chassis.Configure(route_pace == route::pace::sprint ? config::SprintStraightControl(straight_settings)
-                                                       : straight_settings);
+    auto settings = route_pace == route::pace::sprint ? config::SprintStraightControl(straight_settings)
+                                                      : straight_settings;
+    settings.motion.push_handoff_mm = push_handoff_mm;
+    Chassis.Configure(settings);
     Chassis.Observe(frame, true, route_time);
     return Chassis.StartDriveStraight(distance_mm, maximum_rpm);
   }
@@ -452,7 +525,7 @@ class autonomous_program {
     if (!info.active || Busy())
       return false;
     info.motion = autonomous_motion::rolling;
-    return Rolling.StartPath(legs, count);
+    return Rolling.StartPath(legs, count, route_pace == route::pace::sprint);
   }
   bool StartRollingDriveTurnDrive(double before_mm, double angle_deg, double after_mm, double maximum_rpm,
                                   double entry_mm_s, double timeout_ms) {
@@ -468,11 +541,12 @@ class autonomous_program {
     Rolling.Cancel();
     Publish();
   }
-  bool StartPushFor(double milliseconds, double volts = route::DEFAULT_PUSH_VOLTS) {
+  bool StartPushFor(double milliseconds, double volts = route::DEFAULT_PUSH_VOLTS,
+                    double moving_limit_rpm = 0) {
     if (!info.active || Busy())
       return false;
     info.motion = autonomous_motion::push;
-    return Pushing.StartPushFor(milliseconds, volts, route_pace == route::pace::sprint);
+    return Pushing.StartPushFor(milliseconds, volts, route_pace == route::pace::sprint, moving_limit_rpm);
   }
   drive::push_state PushState() const {
     return Pushing.Info().state;
@@ -493,6 +567,7 @@ class autonomous_program {
   }
 
  private:
+  bool test_rolling_in_route = false;
   void RunRoutine();  // 只在 src/route.cpp 编排动作，同一份路线用于实车调试和比赛。
   void RunRoute(std::initializer_list<route::command> commands, route::pace pace = route::pace::normal);
   void ConfigureRouteTurn() {
@@ -529,7 +604,9 @@ class autonomous_program {
   void CancelAll(bool completed = false);  // 正常结束保留机构完成停止方式，取消则采用取消方式。
   bool FireMechanismTrigger();
   bool StartPoint(const route::command& command);
+  bool StartRollingToPose(const route::command& command);
   bool PointPoseReady() const;
+  bool rolling_to_pose = false;
   double PointBearingError(const route::command& command) const;
   double PointTurnTolerance(double distance_mm) const;
   void Publish();
