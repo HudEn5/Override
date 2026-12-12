@@ -15,6 +15,7 @@ export const QUALITY_HEADER = 'sequence,time_ms,left_rejected_mask,right_rejecte
 export const TURN_HEADER = 'sequence,turn_time_ms,elapsed_ms,angle_deg,target_deg,error_deg,rate_deg_s,target_rpm,left_command_mV,right_command_mV,state';
 export const TURN_PROFILE_HEADER = 'sequence,turn_time_ms,elapsed_ms,reference_deg,reference_rate_deg_s,duration_ms,peak_rate_deg_s,phase,tracking_error_deg';
 export const POSE_HEADER = 'sequence,pose_time_ms,x_mm,y_mm,heading_deg,valid,needs_reset';
+export const PICKUP_HEADER = 'pickup_sequence,run,step,time_ms,event,x_mm,y_mm,heading_deg,pose_valid,arm_samples,left_deg,right_deg,peak_left_deg,peak_right_deg,peak_time_ms,min_arm_command_mV';
 export const CORNER_HEADER = 'sequence,corner_time_ms,elapsed_ms,phase,state,distance_mm,remaining_mm,angle_deg,reference_deg,error_deg,rate_deg_s,center_rpm,left_target_rpm,right_target_rpm,left_command_mV,right_command_mV';
 
 export const ROLLING_HEADER = 'sequence,rolling_time_ms,elapsed_ms,phase,state,distance_mm,segment_remaining_mm,angle_deg,reference_deg,error_deg,rate_deg_s,center_rpm,left_target_rpm,right_target_rpm,left_command_mV,right_command_mV,completed_turns,total_turns,measured_entry_mm_s,lateral_mm';
@@ -44,6 +45,9 @@ function validFields(kind, f) {
     case 'DTN': return Number(f[2]) >= 0 && voltage(8) && voltage(9) && integer(10, 0, 4);
     case 'DTA': return Number(f[2]) >= 0 && Number(f[5]) >= 0 && Number(f[6]) >= 0 && integer(7, 0, 4);
     case 'DPO': return flags(5,6) && !(f[5]==='1' && f[6]==='1');
+    case 'DPK': return integer(0, 1) && integer(1, 1) && integer(2) && integer(3) && integer(4, 0, 2) &&
+      flags(8) && integer(9) && integer(14, 0, Number(f[3])) && integer(15, -12000, 0) &&
+      Number(f[12]) >= Number(f[10]) && Number(f[13]) >= Number(f[11]);
     case 'DRL': return Number(f[2]) >= 0 && integer(3, 0, 4) && integer(4, 0, 4) && voltage(14) && voltage(15) &&
       integer(16, 0, 16) && integer(17, 0, 16) && Number(f[16]) <= Number(f[17]) &&
       (!['1','2'].includes(f[4]) || Number(f[17]) > 0);
@@ -73,6 +77,8 @@ export class DriveLines {
   pushes = 0;
   turnProfiles = 0;
   poses = 0;
+  pickups = 0;
+  onPickup = () => {};
   constructor(onSample, onDiagnostic = () => {}, onHeading = () => {}, onVelocity = () => {}, onProfile = () => {}, onQuality = () => {}, onTurn = () => {}, onCorner = () => {}, onTuning = () => {}, onRoute = () => {}, onPush = () => {}, onTurnProfile = () => {}, onPose = () => {}, onRolling = () => {}) {
     this.onSample = onSample; this.onDiagnostic = onDiagnostic; this.onHeading = onHeading;
     this.onVelocity = onVelocity;
@@ -93,6 +99,13 @@ export class DriveLines {
       const line = this.pending.slice(0, end).replace(/\x1b\[[0-9;]*m/g, '').trim();
       this.pending = this.pending.slice(end + 1);
       const record = line.startsWith('#web#') ? line.slice(5) : line;
+      if (record.startsWith('DPK,')) {
+        const fields = record.slice(4).split(',');
+        if (fields.length !== 16 || fields.some(x => !x.trim() || !Number.isFinite(Number(x))) ||
+            !validFields('DPK', fields)) this.malformed++;
+        else { this.pickups++; this.onPickup(fields); }
+        continue;
+      }
       const legacy = record.startsWith('DSV,');
       const diagnostic = record.startsWith('DLM,');
       const heading = record.startsWith('DHD,');
@@ -185,7 +198,7 @@ export async function capture(seconds) {
   const stem = path.join(directory, `drive-websocket-${Date.now()}`);
   // wx 防止覆盖已有的实测数据。原始日志保留不完整行，便于定位传输问题。
   const csv = fs.openSync(`${stem}.csv`, 'wx');
-  let raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling;
+  let raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling, pickups;
   try {
     raw = fs.openSync(`${stem}.log`, 'wx');
     motors = fs.openSync(`${stem}-motors.csv`, 'wx');
@@ -214,8 +227,10 @@ export async function capture(seconds) {
     fs.writeSync(turnProfiles, `${TURN_PROFILE_HEADER}\n`);
     poses = fs.openSync(`${stem}-pose.csv`, 'wx');
     fs.writeSync(poses, `${POSE_HEADER}\n`);
+    pickups = fs.openSync(`${stem}-pickup.csv`, 'wx');
+    fs.writeSync(pickups, `${PICKUP_HEADER}\n`);
   } catch (error) {
-    for (const fd of [csv, raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling]) if (fd !== undefined) fs.closeSync(fd);
+    for (const fd of [csv, raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling, pickups]) if (fd !== undefined) fs.closeSync(fd);
     throw error;
   }
   let samples = 0, bytes = 0, latest, latestQuality, latestTuning, latestVelocity, latestCorner, latestRoute, connected = false;
@@ -236,6 +251,7 @@ export async function capture(seconds) {
   fields => fs.writeSync(turnProfiles, `${fields.join(',')}\n`),
   fields => { fs.writeSync(poses, `${fields.join(',')}\n`); latestPose = fields; },
   fields => { fs.writeSync(rolling, `${fields.join(',')}${fields.length === 18 ? ',,' : ''}\n`); latestRolling = fields; latestKind = 'rolling'; latestMotionSequence = Number(fields[0]); });
+  parser.onPickup = fields => fs.writeSync(pickups, `${fields.join(',')}\n`);
   fs.writeSync(csv, `${HEADER}\n`);
   console.log(`只读采集 ${seconds}s，设备 ${device.platform} ${device.device}，VS Code ID=${device.instanceId}`);
   console.log(`CSV: ${stem}.csv`);
@@ -247,6 +263,7 @@ export async function capture(seconds) {
   console.log(`转向角度、角速度、轮速目标和状态: ${stem}-turn.csv`);
   console.log(`角速度规划参考、阶段及跟踪误差: ${stem}-turn-profile.csv`);
   console.log(`编码器与IMU位姿推算: ${stem}-pose.csv`);
+  console.log(`翻 Toggle 和取件: ${stem}-pickup.csv`);
   console.log(`连续圆角阶段、距离、航向和两侧目标: ${stem}-corner.csv`);
   console.log(`移动转向阶段、当前段余量和转向计数: ${stem}-rolling.csv`);
   console.log(`高速整定指标与终态: ${stem}-tuning.csv`);
@@ -337,13 +354,14 @@ export async function capture(seconds) {
       ws.onclose = () => finish(new Error('设备数据通道提前关闭；检查 VS Code 设备选择和连接'));
     });
   } finally {
-    for (const fd of [csv, raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling]) fs.closeSync(fd);
+    for (const fd of [csv, raw, motors, headings, velocities, profiles, quality, turns, corners, tuning, routes, pushes, turnProfiles, poses, rolling, pickups]) fs.closeSync(fd);
+    console.log(`翻 Toggle 和取件记录：${parser.pickups} 条`);
     console.log(`采集结束：连接=${connected}，字节=${bytes}，有效样本=${samples}，电机诊断=${parser.diagnostics}，航向=${parser.headings}，速度闭环=${parser.velocities}，规划=${parser.profiles}，质量=${parser.qualities}，转向=${parser.turns}，圆角=${parser.corners}，移动转向=${parser.rolling}，高速汇总=${parser.tuning}，路线=${parser.routes}，位姿=${parser.poses}，坏行=${parser.malformed}，其他行=${parser.other}，末尾未完成字符=${parser.pending.length}`);
   }
-  if (!samples && !parser.poses && !parser.pushes && !parser.routes && !parser.tuning && !parser.corners && !parser.rolling && !parser.turns && !parser.profiles) throw new Error(bytes ? '收到输出，但没有完整运动数据；请确认运行的是包含底盘采样的 Bartmoss' : '没有收到样本；请确认 Bartmoss 运行中、LOG:ON 和无线连接正常');
+  if (!samples && !parser.pickups && !parser.poses && !parser.pushes && !parser.routes && !parser.tuning && !parser.corners && !parser.rolling && !parser.turns && !parser.profiles) throw new Error(bytes ? '收到输出，但没有完整运动数据；请确认运行的是包含底盘采样的 Bartmoss' : '没有收到样本；请确认 Bartmoss 运行中、LOG:ON 和无线连接正常');
   if (!samples && latestVelocity) console.log('精简回传：速度由 velocity.csv 的目标减误差获得；基础速度和电机诊断 CSV 仅有表头。');
   else if (!parser.diagnostics) console.log('未收到 LM/LF 角度、电流记录；仅有速度数据，不能完成电机交叉诊断。');
-  return { samples, bytes, diagnostics: parser.diagnostics, tuning: parser.tuning, corners: parser.corners, rolling: parser.rolling, turns: parser.turns, turnProfiles: parser.turnProfiles, profiles: parser.profiles, routes: parser.routes, pushes: parser.pushes, poses: parser.poses };
+  return { samples, bytes, diagnostics: parser.diagnostics, tuning: parser.tuning, corners: parser.corners, rolling: parser.rolling, turns: parser.turns, turnProfiles: parser.turnProfiles, profiles: parser.profiles, routes: parser.routes, pushes: parser.pushes, poses: parser.poses, pickups: parser.pickups };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

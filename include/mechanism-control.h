@@ -7,12 +7,14 @@
 // 非阻塞机构适配接口：由main调用，只计算输出，不创建线程或写电机。
 namespace mechanism {
 enum class channel { arm, claw, piston };
-enum class operation { preset, lift_angle, claw_open, claw_close };
+enum class operation { preset, lift_angle, claw_open, claw_close, toggle_preload };
 struct request {
   operation kind = operation::preset;
   int preset = 0;
   double target = 0;  // 抬升为电机度，夹爪为通电毫秒。
-  double volts = 0;   // 仅直接夹爪动作使用，正数表示电压大小。
+  double volts = 0;   // 夹爪或翻筒预紧电压，正数表示大小。
+  bool finish_on_contact = false;  // 仅在放料下降时允许受阻完成。
+  bool hold_zero = false;  // 翻 Toggle 前回零，保持到下一条手臂指令。
   double hold_volts = 0;  // 闭爪到时后继续施加的夹持电压。
 };
 struct output {
@@ -24,6 +26,7 @@ struct status {
   drive::motion_state state = drive::motion_state::idle;
   const char* reason = "READY";  // 仅使用不可变静态字符串，不能指向可变/临时缓冲区。
   output command;
+  double arm_deg = 0;  // 手臂通道的实际角度，用于记录放料结束位置。
 };
 class controller {
  public:
@@ -34,6 +37,7 @@ class controller {
     return action.kind == operation::preset && Start(action.preset, timeout_ms, now_ms);
   }
   virtual void Update(double now_ms) = 0;
+  virtual void ReleasePreload() {}
   virtual status Info() const = 0;
   virtual void Cancel() = 0;
 };
@@ -73,8 +77,12 @@ class scheduler {
     return data;
   }
   bool Available(channel value) const {
-    return Valid(value) && adapters[static_cast<int>(value)] &&
-           data.channels[static_cast<int>(value)].feedback.state != drive::motion_state::running;
+    if (!Valid(value) || !adapters[static_cast<int>(value)])
+      return false;
+    const auto& current = data.channels[static_cast<int>(value)];
+    // 翻 Toggle 的回零在后台运行，下一条手臂指令可直接接管。
+    return current.feedback.state != drive::motion_state::running ||
+           (value == channel::arm && current.action.hold_zero);
   }
   bool Start(channel value, int preset, double timeout_ms, double now) {
     request action;
@@ -113,6 +121,13 @@ class scheduler {
       return Fail("MECH START");
     return true;
   }
+  // 在本拍读回手臂输出前释放预紧，不影响夹爪和其他手臂动作。
+  void ReleasePreload() {
+    const auto& arm = data.channels[arm_index];
+    if (arm.claimed && arm.action.kind == operation::toggle_preload &&
+        arm.feedback.state == drive::motion_state::running)
+      adapters[arm_index]->ReleasePreload();
+  }
   bool Update(double now) {
     if (data.fault)
       return false;
@@ -125,7 +140,8 @@ class scheduler {
         continue;
       const bool was_done = action.feedback.state == drive::motion_state::done;
       const double elapsed = now - action.started_ms;
-      const bool late = !was_done && elapsed > action.timeout_ms;
+      // 预紧的时限本身就是正常结束条件，控制器在到期的第一拍撤压。
+      const bool late = !was_done && elapsed > action.timeout_ms && action.action.kind != operation::toggle_preload;
       if (late && i != arm_index)
         return Fail("MECH TIMEOUT");
       adapters[i]->Update(now);
@@ -211,6 +227,9 @@ class scheduler {
         return action.preset >= 0;
       case operation::lift_angle:
         return value == channel::arm && std::isfinite(action.target);
+      case operation::toggle_preload:
+        return value == channel::arm && action.hold_zero && std::isfinite(action.volts) &&
+               action.volts >= .001 && action.volts <= 1.5;
       case operation::claw_open:
       case operation::claw_close:
         return value == channel::claw && std::isfinite(action.target) && action.target >= 0 &&
@@ -224,7 +243,7 @@ class scheduler {
     const int i = static_cast<int>(stop);
     return i >= 0 && i <= 3;
   }
-  // 超时只撤掉手臂输出。保留失败终态，等待步骤可以继续，其他通道照常工作。
+  // 手臂超时只撤掉手臂输出，底盘和后续动作继续执行。
   bool HandleTimeout(unsigned i) {
     if (i != arm_index)
       return Fail("MECH TIMEOUT");

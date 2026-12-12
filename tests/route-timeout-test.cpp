@@ -40,6 +40,10 @@ void MissingTimeout() {
   ClawClose(500, 12.0);
 #elif MISSING_ROUTE_TIMEOUT == 15
   ReverseToPoint(100, 100, 100, 100);
+#elif MISSING_ROUTE_TIMEOUT == 21
+  PushForToggle(600, -3.5, 1.0, 200, 2300);
+#elif MISSING_ROUTE_TIMEOUT == 22
+  HoldArmDown();
 #elif MISSING_ROUTE_TIMEOUT == 17
   DriveTurnDriveToPose(120, -35, 736, -350, -5, 150, 300, 350);
 #elif MISSING_ROUTE_TIMEOUT == 20
@@ -55,8 +59,13 @@ void MissingTimeout() {
 #endif
 
 static route::command requested = route::Wait(500, 100);
+static bool test_retry = false;
 static bool following_started = false;
 void autonomous_program::RunRoutine() {
+  if (test_retry) {
+    RunRoute({route::Wait(20, 100), requested});
+    return;
+  }
   RunRoute({requested, route::Wait(0, 100)});
   if (info.step > 0)
     following_started = true;
@@ -111,8 +120,45 @@ void Check(const route::command& command, bool done, const char* status = "TIMEO
     assert(p.Info().time_ms == command.timeout_ms);
 }
 
+// 等待动作先启动，使下一条直行在测速仍显示移动时进入正常路线入口。
+static void CheckMovingRetry(int budget, int stop_at, int offline_at, int finish_at, const char* status) {
+  test_retry = true;
+  requested = route::DriveStraight(100, 100, budget);
+  autonomous_program p;
+  drive::straight_config settings;
+  settings.motion.wheel_diameter_mm = 69.85;
+  settings.left_forward.calibrated = true;
+  settings.left_forward.kV = 16;
+  settings.right_forward = settings.left_reverse = settings.right_reverse = settings.left_forward;
+  p.Configure(settings, drive::turn_config());
+  drive::straight_feedback frame;
+  frame.inertial_ready = frame.position.valid = frame.velocity.valid = true;
+  for (int t = 0; t <= finish_at; t += 20) {
+    frame.stopped = t == 0 || t >= stop_at;
+    frame.motors_online = t < offline_at;
+    frame.velocity.time_ms = t;
+    ++frame.velocity.sequence;
+    p.Update(true, frame, t);
+    if (t >= 20 && t < stop_at && t < finish_at) {
+      if (std::strcmp(p.Info().status, "WAIT STOP"))
+        std::fprintf(stderr, "Expected WAIT STOP at %d ms, got %s\n", t, p.Info().status);
+      assert(!std::strcmp(p.Info().status, "WAIT STOP"));
+      assert(p.Info().left_mV == 0 && p.Info().right_mV == 0);
+    }
+    if (t == stop_at && t < finish_at)
+      assert(p.Info().active && p.Info().motion == autonomous_motion::straight && !p.Info().waiting);
+    assert(p.Info().finished == (t == finish_at));
+  }
+  assert(!std::strcmp(p.Info().status, status));
+  test_retry = false;
+}
+
 int main() {
   using namespace route;
+  CheckMovingRetry(120, 80, 1000, 140, "TIMEOUT");
+  CheckMovingRetry(120, 1000, 1000, 140, "TIMEOUT");
+  CheckMovingRetry(1000, 1000, 1000, 420, "MOVING");
+  CheckMovingRetry(1000, 1000, 60, 60, "MOTOR OFF");
   Check(DriveStraight(100, 100, 100), false);
   Check(Turn(90, 100, 100), false);
   Check(TurnToHeading(90, 100, 100), false);

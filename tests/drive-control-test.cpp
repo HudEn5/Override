@@ -91,6 +91,7 @@ int main() {
   motors[0].position_deg += 10000;
   value = guarded.Update(motors, 80);
   assert(!value.encoder_velocity_valid && value.encoder.position_pair_mask == 15 && value.encoder.jump_mask == 1);
+  assert(std::fabs(value.encoder.raw_rpm[0] - 10000. / .12) < 1e-6 && value.encoder.raw_rpm[1] == 0);
   motors[2].position_valid = false;
   value = guarded.Update(motors, 100);
   assert(!value.encoder_velocity_valid && value.encoder.position_pair_mask == 11 && !value.encoder.jump_mask);

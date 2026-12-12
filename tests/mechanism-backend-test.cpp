@@ -17,6 +17,28 @@ static mechanisms::feedback Frame(double left = 80, double right = -25) {
 }
 
 int main() {
+  // 两侧速度不能相互抵消。单侧快速下行时提前减力，静止后重新按实际余量给电。
+  mechanisms::lift_controller toggle;
+  toggle.observe(Frame(0, 0), true, 0);
+  assert(toggle.zero_here(true));
+  assert(toggle.LiftTo(0, 2300, false, true, 1500));
+  assert(toggle.info().left_mV == -1500 && toggle.info().right_mV == -1500);
+  auto down = Frame(-2.1, -2.1);
+  down.left_deg_s = 40;
+  down.right_deg_s = -40;
+  toggle.observe(down, true, 10);
+  assert(toggle.info().left_mV == -750 && toggle.info().right_mV == -750);
+  down.left_deg_s = -55;
+  down.right_deg_s = 55;
+  toggle.observe(down, true, 20);
+  assert(toggle.info().left_mV == 0 && toggle.info().right_mV == 0 && toggle.busy());
+  toggle.observe(Frame(-3.2, -2), true, 30);
+  assert(toggle.info().left_mV == -1000 && toggle.info().right_mV == -1000);
+  toggle.observe(Frame(-3, -3), true, 40);
+  assert(toggle.info().left_mV == -1500 && toggle.info().right_mV == -1500);
+  toggle.cancel();
+  assert(!toggle.LiftTo(0, 2300, false, true, 1501));
+
   mechanisms::arm_tuning_test tuning(4000, 8000, 2500, 65, 800);
   mechanisms::lift_info tuning_position;
   tuning_position.homed = true;
@@ -105,19 +127,50 @@ int main() {
   assert(held_schedule.Update(220) && holding.LiftInfo().homed);
 
   // 升降中坏帧立即撤压，有效数据恢复后继续。连续坏帧超过窗口才报故障。
+  // 放宽到位容差时，任一侧超出独立的 2° 行程余量仍必须撤压。
+  mechanisms::lift_config wide_window;
+  wide_window.tolerance_deg = 5;
+  for (double pos : {-2.1, 602.1}) {
+    mechanisms::lift_controller limited;
+    limited.configure(wide_window);
+    limited.observe(Frame(0, 0), true, 0);
+    assert(limited.zero_here(true) && limited.LiftTo(45, 3000));
+    limited.observe(Frame(pos, 0), true, 10);
+    assert(!std::strcmp(limited.info().status, "POSITION LIMIT"));
+    assert(limited.info().left_mV == 0 && limited.info().right_mV == 0);
+  }
   mechanisms::lift_controller moving;
   moving.observe(Frame(), true, 0);
   assert(moving.zero_here(true) && moving.LiftTo(45, 4000));
   moving.observe(speed_spike, true, 10);
   assert(moving.busy() && moving.info().left_mV == 0 && !std::strcmp(moving.info().status, "ARM WAIT"));
+  assert(!std::strcmp(moving.info().sensor_fault, "L SPEED RANGE"));
   moving.observe(Frame(), true, 20);
-  assert(moving.busy() && moving.info().left_mV > 0);
+  assert(moving.busy() && moving.info().left_mV > 0 && !moving.info().sensor_fault);
   for (int now = 30; now < 130; now += 10) {
     moving.observe(speed_spike, true, now);
     assert(moving.busy() && moving.info().left_mV == 0);
   }
   moving.observe(speed_spike, true, 130);
   assert(moving.info().result == mechanisms::state::error && !std::strcmp(moving.info().status, "ARM SENSOR"));
+  assert(moving.info().fault_left_deg_s == 800 && !std::strcmp(moving.info().sensor_fault, "L SPEED RANGE"));
+  auto invalid_right = Frame();
+  invalid_right.arm_valid = false;
+  invalid_right.right_deg = std::numeric_limits<double>::quiet_NaN();
+  moving.observe(invalid_right, true, 140);
+  assert(!moving.LiftTo(0, 4000) && !std::strcmp(moving.info().sensor_fault, "R POSITION"));
+
+  // 复现目标 120°、停稳在 126.8°/127° 的实车读数。任一侧偏低或超过 128° 仍须等待。
+  for (double right : {119.8, 127., 128., 128.2}) {
+    mechanisms::lift_controller lift;
+    lift.observe(Frame(0, 0), true, 0);
+    assert(lift.zero_here(true) && lift.LiftTo(120, 4000));
+    for (int now : {100, 200, 300}) {
+      lift.observe(Frame(126.8, right), true, now);
+      assert(lift.info().left_mV == 0 && lift.info().right_mV == 0);
+    }
+    assert(lift.at_target() == (right >= 120 && right <= 128));
+  }
 
   // 调度器把路线中显式指定的预算原样传给真实后端。
   mechanisms::lift_adapter timed;
@@ -161,7 +214,23 @@ int main() {
       assert(loaded.at_target());
   }
 
-  // 下降停滞也继续到动作截止，保持原下降电压上限。
+  // 放料时一侧仍在下降不能提前松爪。两侧位置稳定后，速度读数抖动也不应拖到超时。
+  mechanisms::lift_controller placement;
+  placement.observe(Frame(0, 0), true, 0);
+  assert(placement.zero_here(true));
+  placement.observe(Frame(45, 45), true, 10);
+  assert(placement.LiftTo(25, 2000, true));
+  for (int now = 20; now <= 540; now += 10) {
+    auto cup = Frame(32, 32.4 + std::max(0, 400 - now) * .02);
+    cup.left_deg_s = cup.right_deg_s = now % 20 ? 15 : -15;
+    placement.observe(cup, true, now);
+    if (now <= 400)
+      assert(placement.busy());
+  }
+  assert(placement.at_target() && !std::strcmp(placement.info().status, "CONTACT"));
+  assert(!placement.info().left_mV && !placement.info().right_mV);
+
+  // 普通下降停滞也继续到动作截止，保持原下降电压上限。
   mechanisms::lift_controller blocked_down;
   blocked_down.observe(Frame(), true, 0);
   assert(blocked_down.zero_here(true));

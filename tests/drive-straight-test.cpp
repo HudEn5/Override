@@ -89,6 +89,21 @@ int main() {
   assert(!c.StartDriveStraight(std::numeric_limits<double>::quiet_NaN(), 100));
   assert(!c.StartDriveStraight(500, 0));
   assert(!c.StartDriveStraight(500, 601));
+  // 10 ms 主循环在两次 20 ms 测速之间进入停车窗口，旧补偿不能再驱动电机。
+  c.Configure(Config());
+  f = Frame();
+  c.Observe(f, true, 0);
+  assert(c.StartDriveStraight(45, 20));
+  f.velocity.sequence++;
+  f.velocity.time_ms = 20;
+  c.Observe(f, true, 20);
+  c.UpdateDriveStraight();
+  assert(c.Info().velocity.left_correction_mV > 0);
+  f.position.left_deg = f.position.right_deg = 86;
+  c.Observe(f, true, 30);
+  c.UpdateDriveStraight();
+  assert(c.Info().motion.running && c.Info().motion.target_rpm == 0);
+  assert(c.Info().left_mV == 0 && c.Info().right_mV == 0);
   std::puts(
       "Straight API checks passed: two-argument start, signed distance, zero, busy, heading reset and "
       "faults.");

@@ -7,13 +7,19 @@ namespace drive {
 // 连续移动转向的独立快照；距离余量只针对当前直线段，不能当作全路线余量。
 using rolling_state = motion_state;
 struct rolling_info {
+  speed_fault_info speed_fault;
   rolling_state state = rolling_state::idle;
   const char* status = "READY";
   int phase = 0;  // 0 空闲，1 进入直线，2 移动转向，3 后续直线，4 终点停稳。
   unsigned completed_turns = 0, total_turns = 0;
+  unsigned bridged_samples = 0;
+  unsigned deferred_positions = 0;
+  double feedforward_only_ms = 0;
+  bool goal_contact = false;
   double time_ms = 0, elapsed_ms = 0, distance_mm = 0, segment_remaining_mm = 0;
   double reference_deg = 0, angle_deg = 0, error_deg = 0, rate_deg_s = 0;
   double measured_entry_mm_s = 0, lateral_mm = 0;  // 最近一次入弯实测车心速度，以及相对当前直线的横向偏差。
+  double exit_rate_deg_s = 0, peak_exit_error_deg = 0, last_10_mm_ms = 0;
   double center_rpm = 0, left_target_rpm = 0, right_target_rpm = 0;
   int left_mV = 0, right_mV = 0;
   velocity_loop_info velocity;
@@ -23,6 +29,8 @@ struct rolling_info {
 struct rolling_leg {
   double before_mm = 0, angle_deg = 0, after_mm = 0;
   double maximum_rpm = 0, entry_mm_s = 0, timeout_ms = 0;
+  bool stop_at_goal = false;
+  double goal_sprint_ms = 0;
 };
 constexpr unsigned MAX_ROLLING_TURNS = 16;
 
@@ -45,10 +53,19 @@ class rolling_controller {
     return info;
   }
   void Observe(const straight_feedback& f, bool permission, double time) {
+    // 只有一帧差分转速跳变时沿用上次测速，保持原序号，速度环不会重复积分。
+    const auto previous = frame.velocity;
+    const bool bridge = permission && !InGoalSprint() && CanBridgeSpike(f, time);
     frame = f;
+    if (bridge) {
+      frame.velocity = previous;
+      if (!bridging)
+        ++info.bridged_samples;
+    }
+    bridging = bridge;
     allowed = permission;
     now = time;
-    Velocity.Observe(f.velocity, time);
+    Velocity.Observe(frame.velocity, time);
   }
   bool StartDriveTurnDrive(double before_mm, double angle_deg, double after_mm, double maximum_rpm,
                            double entry_mm_s, double timeout_ms) {
@@ -66,6 +83,9 @@ class rolling_controller {
     if (info.state == rolling_state::running)
       return false;
     info = rolling_info();
+    goal_since = goal_yaw_since = -1;
+    pending_position_ms = 0;
+    bridging = false;
     if (!std::isfinite(exit_line_offset_mm) || !legs || count == 0 || count > MAX_ROLLING_TURNS ||
         !Positive(straight.motion.wheel_diameter_mm) ||
         !Positive(straight.motion.motor_revs_per_wheel_rev) || !Positive(turn.track_width_mm) ||
@@ -80,6 +100,7 @@ class rolling_controller {
                                   turn.kD,
                                   turn.profile_finish_kP,
                                   turn.minimum_finish_rpm,
+                                  turn.minimum_rate_deg_s,
                                   turn.rate_filter_ms,
                                   config.exit_heading_kP,
                                   config.exit_heading_kD,
@@ -109,6 +130,9 @@ class rolling_controller {
     turn_count = count;
     for (unsigned i = 0; i < count; ++i) {
       const auto& leg = legs[i];
+      if (!std::isfinite(leg.goal_sprint_ms) || leg.goal_sprint_ms < 0 ||
+          (leg.goal_sprint_ms > 0 && !(pickup_turn && leg.stop_at_goal)))
+        return Fail("ROLL CONFIG");
       if (!std::isfinite(leg.before_mm) || (leg.before_mm < 0 && !pickup_turn) || !std::isfinite(leg.after_mm) ||
           leg.after_mm < 0 || (!Positive(std::fabs(leg.angle_deg)) && !(protect_first && i == 0 && leg.angle_deg == 0)) || std::fabs(leg.angle_deg) > 180 ||
           !Positive(leg.maximum_rpm) || leg.maximum_rpm > 600 || !Positive(leg.entry_mm_s) ||
@@ -196,10 +220,25 @@ class rolling_controller {
     }
     if (dt_ms == 0)
       return;
-    const double dt = dt_ms / 1000, position = Position();
-    if (std::fabs(position - previous_position) > 720 * mm_s_per_rpm * dt + 1) {
-      Fail("POSITION JUMP");
+    const bool sprint = InGoalSprint();
+    const double dt = dt_ms / 1000;
+    double position = Position();
+    if (!std::isfinite(position)) {
+      Fail("POSITION ERR");
       return;
+    }
+    // 中场末段遇到单拍跳变，保留上次可信位置，下一拍按累计时间和累计位移复核。
+    const double window_ms = dt_ms + pending_position_ms;
+    if (std::fabs(position - previous_position) > 720 * mm_s_per_rpm * window_ms / 1000 + 1) {
+      if (!sprint || window_ms >= 60) {
+        Fail("POSITION JUMP");
+        return;
+      }
+      ++info.deferred_positions;
+      pending_position_ms = window_ms;
+      position = previous_position;
+    } else {
+      pending_position_ms = 0;
     }
     info.time_ms = now;
     info.elapsed_ms = now - started_at;
@@ -225,7 +264,8 @@ class rolling_controller {
     }
     if (!turning && turns < turn_count)
       entry = entries[turns];
-    const double actual_center = (frame.velocity.left_rpm + frame.velocity.right_rpm) / 2;
+    const double actual_center = sprint && !Velocity.Fresh(now) ? center :
+                                 (frame.velocity.left_rpm + frame.velocity.right_rpm) / 2;
     const double direction = segment < 0 ? -1. : 1.;
     const double remaining = direction * (segment - (follow_vertices ? along : position - phase_origin)) -
                              (turns < turn_count ? leads[turns] : 0);
@@ -245,23 +285,38 @@ class rolling_controller {
       Profile = motion::trapezoid_profile(path[turns].angle_deg, (max_rpm - entry) * deg_s_per_rpm,
                                           turn.angular_acceleration_deg_s2, turn.angular_deceleration_deg_s2);
     }
+    // 倒车换向只允许单弯，转向时车心同时从负速切到正速，需给旋转留出制动余量。
+    const bool reverse_entry = path[0].before_mm < 0;
+    const bool midfield = path[turn_count - 1].stop_at_goal;
+    const double exit_rate = std::max(config.rate_tolerance_deg_s,
+                                      midfield ? std::min(30., turn.minimum_rate_deg_s) : turn.minimum_rate_deg_s);
     double request = 0, yaw_request = 0;
     if (turning) {
       const double elapsed = (now - turn_started) / 1000;
       const auto reference = Profile.Sample(elapsed);
+      const bool profile_done = elapsed >= Profile.Duration();
       info.reference_deg = completed_heading + reference.position;
       info.error_deg = info.reference_deg - frame.heading_deg;
       const double final_error = completed_heading + path[turns].angle_deg - frame.heading_deg;
       info.phase = 2;
       info.status = "ROLL TURN";
       request = entry;
+      const double damping = reverse_entry && profile_done ? config.exit_heading_kD : turn.kD;
       yaw_request = reference.velocity / deg_s_per_rpm +
-                    (elapsed >= Profile.Duration() ? turn.profile_finish_kP : turn.kP) * info.error_deg +
-                    turn.kD * (reference.velocity - info.rate_deg_s);
-      if (elapsed >= Profile.Duration() && std::fabs(final_error) > config.angle_tolerance_deg &&
+                    (profile_done ? turn.profile_finish_kP : turn.kP) * info.error_deg +
+                    damping * (reference.velocity - info.rate_deg_s);
+      const bool yaw_ready = !reverse_entry || std::fabs(info.rate_deg_s) <= exit_rate;
+      if (reverse_entry && yaw_request * final_error > 0) {
+        // 转弯时车心继续向前，角速度制动预留 40 ms。
+        const double deceleration = turn.angular_deceleration_deg_s2;
+        const double delay = deceleration * .04;
+        const double cap = std::sqrt(delay * delay + 2 * deceleration * std::fabs(final_error)) - delay;
+        yaw_request = std::copysign(std::min(std::fabs(yaw_request), cap / deg_s_per_rpm), final_error);
+      }
+      if (profile_done && yaw_ready && std::fabs(final_error) > config.angle_tolerance_deg &&
           std::fabs(yaw_request) < turn.minimum_finish_rpm)
         yaw_request = std::copysign(turn.minimum_finish_rpm, final_error);
-      if (elapsed >= Profile.Duration() && std::fabs(final_error) <= config.angle_tolerance_deg) {
+      if (profile_done && yaw_ready && std::fabs(final_error) <= config.angle_tolerance_deg) {
         if (follow_vertices) {
           const double angle = path[turns].angle_deg * PI / 180;
           const double dx = along - segment;
@@ -272,6 +327,8 @@ class rolling_controller {
           info.lateral_mm = lateral;
         }
         completed_heading += path[turns].angle_deg;
+        info.exit_rate_deg_s = info.rate_deg_s;
+        info.peak_exit_error_deg = 0;
         ++turns;
         info.completed_turns = turns;
         turning = false;
@@ -294,22 +351,65 @@ class rolling_controller {
       request = direction * std::min(
           max_rpm, std::sqrt(exit * exit + 2 * decel * budget / mm_s_per_rpm));
       if (follow_vertices && remaining > 0) {
-        // 向前看一段距离纠正横向偏差，接近终点时逐渐恢复名义航向。
-        const double correction = std::atan2(lateral, 85.) * 180 / PI;
-        info.reference_deg -= direction * std::min(1., remaining / 55.) * std::max(-10., std::min(10., correction));
+        // 换向出弯后逐渐引入纠偏。高速看远，剩余距离变短时恢复近距离跟踪。
+        const bool exiting = reverse_entry && turns > 0;
+        const double preview = std::min(remaining * .12, std::fabs(actual_center) * mm_s_per_rpm * .25);
+        const double lookahead = exiting ? std::max(85., preview) : 85.;
+        const double blend = exiting ? std::min(1., (now - section_started) / 200.) : 1.;
+        const double correction = blend * std::atan2(lateral, lookahead) * 180 / PI;
+        // 中场刚出弯时优先稳住原航向，前 200 ms 横向修正最多 2°，随后 200 ms 恢复。
+        const double limit = midfield && exiting
+            ? std::max(2., std::min(10., 2. + (now - section_started - 200.) * .04)) : 10.;
+        info.reference_deg -= direction * std::min(1., remaining / 55.) * std::max(-limit, std::min(limit, correction));
         info.error_deg = info.reference_deg - frame.heading_deg;
       }
       yaw_request = config.exit_heading_kP * info.error_deg - config.exit_heading_kD * info.rate_deg_s;
-      if (std::fabs(info.error_deg) > config.max_heading_error_deg) {
+      if (turns > 0 && now - section_started <= 500)
+        info.peak_exit_error_deg = std::max(info.peak_exit_error_deg, std::fabs(info.error_deg));
+      if (turns == turn_count && std::fabs(remaining) <= 10.)
+        info.last_10_mm_ms += dt_ms;
+      if (!sprint && std::fabs(info.error_deg) > config.max_heading_error_deg) {
         Fail("HEADING ERR");
+        return;
+      }
+      const double final_error = completed_heading - frame.heading_deg;
+      if (sprint) {
+        // 只看出弯后的固定航向，避免横向纠偏改变判据。短暂偏航允许自行恢复。
+        if (std::fabs(final_error) <= 20.)
+          goal_yaw_since = -1;
+        else if (goal_yaw_since < 0)
+          goal_yaw_since = now;
+        else if (now - goal_yaw_since >= 100.) {
+          Fail("GOAL YAW");
+          return;
+        }
+      }
+      if (midfield && turns == turn_count && !pending_position_ms && GoalBlocked(position)) {
+        info.goal_contact = true;
+        info.state = rolling_state::done;
+        info.status = "GOAL STOP";
+        Stop();
         return;
       }
       // 能沿末段继续靠近时，按二维误差进入停车窗口；已到纵向目标仍横偏则停车报错。
       const bool can_stop = !follow_vertices || std::hypot(remaining, lateral) <= config.position_tolerance_mm ||
                             std::fabs(remaining) <= 1.;
       const bool at_end = turns == turn_count && std::fabs(remaining) <= config.position_tolerance_mm && can_stop;
-      const double final_error = completed_heading - frame.heading_deg;
-      if (full_first_line && at_end && std::hypot(remaining, lateral) <= config.position_tolerance_mm &&
+      if (sprint) {
+        info.status = "GOAL RUN";
+        if (remaining <= 0) {
+          info.state = rolling_state::done;
+          info.status = "DONE";
+          Stop();
+          return;
+        }
+        if (now - section_started >= path[0].goal_sprint_ms) {
+          Fail("GOAL TIME");
+          return;
+        }
+        // 保留航向修正和末端减速，取消精确停车、回调、原地补角。
+        request = std::max(request, std::min(100., max_rpm));
+      } else if (full_first_line && at_end && std::hypot(remaining, lateral) <= config.position_tolerance_mm &&
           std::fabs(final_error) > config.angle_tolerance_deg) {
         // 停车窗口内先收准绝对朝向，原命令的超时继续生效。
         info.phase = 4;
@@ -364,19 +464,35 @@ class rolling_controller {
       Fail("ROLL CONFIG");
       return;
     }
-    center = motion::LimitVelocity(center, request, accel, decel, dt);
+    double acceleration = accel;
+    if (reverse_entry && info.phase == 3) {
+      // 转速仍高时平缓提速，保留减速能力和直线最高转速。
+      const double rate = info.rate_deg_s / exit_rate;
+      acceleration /= 1. + rate * rate;
+    }
+    center = motion::LimitVelocity(center, request, acceleration, decel, dt);
     yaw = motion::LimitVelocity(yaw, yaw_request, turn.angular_acceleration_deg_s2 / deg_s_per_rpm,
                                 turn.angular_deceleration_deg_s2 / deg_s_per_rpm, dt);
+    if (sprint)
+      yaw = std::max(-center * .5, std::min(center * .5, yaw));
     const double left = center - yaw, right = center + yaw;
     const double scale = std::max(1., std::max(std::fabs(left), std::fabs(right)) / max_rpm);
     info.left_target_rpm = left / scale;
     info.right_target_rpm = right / scale;
     info.center_rpm = (info.left_target_rpm + info.right_target_rpm) / 2;
-    if (!Velocity.Feedforward(info.left_target_rpm, info.right_target_rpm, info.left_mV, info.right_mV) ||
-        !Velocity.ApplyPID(info.left_target_rpm, info.right_target_rpm, frame.velocity, now, info.left_mV,
-                           info.right_mV, config.correction_fraction)) {
-      Fail("SPEED ERR");
+    if (!Velocity.Feedforward(info.left_target_rpm, info.right_target_rpm, info.left_mV, info.right_mV)) {
+      SpeedFault("FF");
       return;
+    }
+    if (!Velocity.ApplyPID(info.left_target_rpm, info.right_target_rpm, frame.velocity, now, info.left_mV,
+                           info.right_mV, config.correction_fraction)) {
+      if (!sprint) {
+        SpeedFault("PID");
+        return;
+      }
+      // 本拍仅使用上面算出的前馈电压。清空旧补偿，有效测速恢复后重新闭环。
+      info.feedforward_only_ms += dt_ms;
+      Velocity.ResetControl();
     }
     info.velocity = Velocity.Info();
   }
@@ -393,9 +509,43 @@ class rolling_controller {
   }
 
  private:
+  bool InGoalSprint() const {
+    return info.state == rolling_state::running && turn_count == 1 && turns == turn_count &&
+           path[0].goal_sprint_ms > 0;
+  }
   static constexpr double PI = 3.14159265358979323846;
   static bool Positive(double x) {
     return std::isfinite(x) && x > 0;
+  }
+  // 仅高速前进时容许紧随有效样本的单次尖峰。缺位置、连续跳变及过期照常停车。
+  bool CanBridgeSpike(const straight_feedback& f, double time) const {
+    const auto& prev = frame.velocity;
+    const auto& q = f.quality;
+    if (info.state != rolling_state::running || info.phase != 3 || f.velocity.valid ||
+        !prev.Valid() || !Velocity.Fresh(time, 45) || f.velocity.sequence != prev.sequence + 1 ||
+        !(f.velocity.time_ms > prev.time_ms && f.velocity.time_ms - prev.time_ms <= 30) ||
+        !(q.dt_ms >= 10 && q.dt_ms <= 30) || q.left.position_pair_mask != 15 || q.right.position_pair_mask != 15 ||
+        !(q.left.jump_mask || q.right.jump_mask) || prev.left_rpm < 300 || prev.right_rpm < 300)
+      return false;
+    for (int i = 0; i < 4; ++i)
+      if (!(q.left.raw_rpm[i] > 0 && q.left.raw_rpm[i] <= 900 &&
+            q.right.raw_rpm[i] > 0 && q.right.raw_rpm[i] <= 900))
+        return false;
+    return true;
+  }
+  // 只在显式指定的末段检查。仍在给前进电压而车心和朝向几乎不动，判为顶住。
+  bool GoalBlocked(double position) {
+    if (info.center_rpm < 0 || std::max(info.left_mV, info.right_mV) < 700 || now - section_started < 80) {
+      goal_since = -1;
+      return false;
+    }
+    if (goal_since < 0 || std::fabs(position - goal_position) > 1.5 ||
+        std::fabs(frame.heading_deg - goal_heading) > 1.) {
+      goal_since = now;
+      goal_position = position;
+      goal_heading = frame.heading_deg;
+    }
+    return now - goal_since >= 120;
   }
   bool CheckDeadline(double position) {
     // 相邻项共享直段；走完上一项after才开始下一项before的预算。
@@ -440,9 +590,13 @@ class rolling_controller {
     if (!frame.position.valid || !std::isfinite(frame.position.left_deg) ||
         !std::isfinite(frame.position.right_deg))
       return Fail("POSITION ERR");
-    if (!Velocity.Fresh(now))
-      return Fail("SPEED ERR");
+    if (!InGoalSprint() && !Velocity.Fresh(now))
+      return SpeedFault(frame.velocity.Valid() ? "STALE" : "INVALID");
     return true;
+  }
+  bool SpeedFault(const char* reason) {
+    info.speed_fault.Capture(frame, reason);
+    return Fail("SPEED ERR");
   }
   void Stop() {
     info.left_mV = info.right_mV = 0;
@@ -465,6 +619,9 @@ class rolling_controller {
   velocity_control Velocity;
   motion::trapezoid_profile Profile{0, 1, 1, 1};
   bool allowed = false, turning = false, follow_vertices = false, full_first_line = false;
+  bool bridging = false;
+  double goal_since = -1, goal_yaw_since = -1, goal_position = 0, goal_heading = 0;
+  double pending_position_ms = 0;
   double accel = 0, decel = 0, braking_delay_s = 0, along = 0, lateral = 0;
   double exit_line_offset = 0;
   std::array<double, MAX_ROLLING_TURNS> leads;

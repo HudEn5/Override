@@ -14,6 +14,16 @@
 #include "high-speed-control.h"
 #endif
 
+// 本地自动的翻筒和取件记录。位姿取窗口末拍，峰值来自窗口内的每一次有效读数。
+struct pickup_sample {
+  unsigned sequence = 0, run = 0, step = 0, event = 0, samples = 0;
+  double time_ms = 0, peak_ms = 0;
+  drive::pose pose;
+  double left = 0, right = 0, peak_left = 0, peak_right = 0;
+  int min_arm_mV = 0;
+};
+bool PopPickupSample(pickup_sample& value);
+
 // 主循环发布整包状态，显示和回传线程只读取副本，不共享控制器实例。
 struct runtime_info {
   drive::pose pose;

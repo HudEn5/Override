@@ -20,6 +20,9 @@ struct velocity_feedback {
   double time_ms = 0.0;
   double left_rpm = 0.0;
   double right_rpm = 0.0;
+  bool Valid() const {
+    return valid && std::isfinite(time_ms) && time_ms >= 0 && std::isfinite(left_rpm) && std::isfinite(right_rpm);
+  }
 };
 
 struct velocity_loop_info {
@@ -209,9 +212,7 @@ class velocity_control {
   }
 
   void Observe(const velocity_feedback& speed, double now) {
-    const bool valid = speed.valid && std::isfinite(speed.time_ms) && speed.time_ms >= 0 &&
-                       std::isfinite(speed.left_rpm) && std::isfinite(speed.right_rpm) &&
-                       std::isfinite(now) && now >= 0;
+    const bool valid = speed.Valid() && std::isfinite(now) && now >= 0;
     if (valid && (!have_speed || speed.sequence != observed_sequence)) {
       observed_sequence = speed.sequence;
       received_at = now;
@@ -221,8 +222,11 @@ class velocity_control {
       have_speed = false;
   }
   bool Fresh(double now) const {
+    return Fresh(now, config.stale_ms);
+  }
+  bool Fresh(double now, double max_age_ms) const {
     return have_speed && std::isfinite(now) && std::isfinite(config.stale_ms) && config.stale_ms > 0 &&
-           now >= received_at && now - received_at <= config.stale_ms;
+           now >= received_at && now - received_at <= std::min(config.stale_ms, max_age_ms);
   }
   double Slope(bool left, double target) const {
     return Model(left, target).kV;

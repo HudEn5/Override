@@ -5,6 +5,7 @@
 #include <limits>
 
 static double entry_mm_s = 150;
+static double goal_sprint_ms = 0;
 static bool followup = false;
 static int route_mode = 0;
 static double start_x = -62, start_y = 82;
@@ -13,7 +14,12 @@ static bool corrupt_owner = false;
 static int invalid_leg = 0;
 void autonomous_program::RunRoutine() {
   using namespace route;
-  if (route_mode == 17)
+  if (route_mode == 18 || route_mode == 19) {
+    auto midfield = DriveTurnDriveToHeading(-230, -78, 1400, 150, 600, 14000);
+    midfield.stop_at_goal = route_mode == 18;
+    midfield.goal_sprint_ms = goal_sprint_ms;
+    RunRoute({midfield}, pace::sprint);
+  } else if (route_mode == 17)
     RunRoute({DriveTurnDriveToHeading(-300, 77, 600, 150, 400, 10000)}, pace::sprint);
   else if (route_mode == 16)
     RunRoute({DriveTurnDriveToPose(893, 265, 77, 100, 400, 10000)}, pace::sprint);
@@ -126,17 +132,26 @@ void Run(double response, double right_response, int fault = 0) {
     pose.valid = true;
     p.ObservePose(pose);
   }
-  if (route_mode == 17) f.heading_deg = turn_deg;
+  if (route_mode >= 17) f.heading_deg = turn_deg;
   bool crossed_while_turning = false;
   double previous_center = 0;
   p.Update(true, f, 0, route_mode == 14);
-  int previous = 0, turns = 0, exits = 0;
+  int previous = 0, turns = 0, exits = 0, injected = 0;
   bool joined_distance_checked = false;
   for (int tick = 1; tick < 5000 && p.Info().active; ++tick) {
     const auto v = p.Info();
     const auto motor = [](int mv) { return std::copysign(std::max(0., std::abs(mv) - 400.) / 16, mv); };
     l += (motor(v.left_mV) - l) * response;
     r += (motor(v.right_mV) - r) * right_response;
+    // 末段推到固定物体，普通路线即使同样受阻，也不允许按 Goal 接触结束。
+    if (fault == 19 && v.rolling.phase == 3 && v.rolling.segment_remaining_mm < 200) {
+      if (!injected) injected = tick;
+      l = r = 0;
+      if (route_mode == 19 && tick - injected == 15) {
+        assert(v.active && !v.rolling.goal_contact);
+        return;
+      }
+    }
     const double dh = (r - l) * 6 * 69.85 / 1.2 / 325 / 2 * .02;
     const double ds = (l + r) / 2 * 3.141592653589793 * 69.85 / (60 * 1.2) * .02;
     const double mid = (f.heading_deg + (anchored ? turn_deg : 0) + dh / 2) * 3.141592653589793 / 180;
@@ -154,14 +169,31 @@ void Run(double response, double right_response, int fault = 0) {
     f.velocity.time_ms = tick * 20;
     ++f.velocity.sequence;
     f.stopped = std::fabs(l) < 5 && std::fabs(r) < 5;
+    if (fault == 20 || fault == 21) {
+      if (!injected && l > 450 && r > 450) injected = tick;
+      f.velocity.valid = !(injected && tick - injected <= fault - 20);
+      if (!f.velocity.valid) {
+        f.quality.dt_ms = 20;
+        f.quality.left.position_pair_mask = f.quality.right.position_pair_mask = 15;
+        f.quality.left.jump_mask = f.quality.right.jump_mask = 15;
+        for (int i = 0; i < 4; ++i)
+          f.quality.left.raw_rpm[i] = f.quality.right.raw_rpm[i] = 760;
+      }
+    }
     if (fault == 1 && tick == 70)
       f.inertial_ready = false;
     if (fault == 3 && tick == 70)
       f.motors_online = false;
     if (fault == 4 && tick == 70)
       f.position.valid = false;
-    if (fault == 5 && tick == 70)
+    if (fault == 5 && tick == 70) {
       f.velocity.valid = false;
+      f.quality.dt_ms = 20;
+      f.quality.right.jump_mask = 4;
+      f.quality.right.raw_rpm[2] = 758;
+    }
+    if (fault == 7 && tick >= 70)
+      f.velocity.sequence = 69;  // 模拟一直读到同一份测速快照。
     if ((fault == 9 || fault == 10) && tick == 70) {
       assert(p.Info().motion == autonomous_motion::rolling);
       if (fault == 9) {
@@ -191,7 +223,20 @@ void Run(double response, double right_response, int fault = 0) {
       pose.time_ms = tick * 20;
       p.ObservePose(pose);
     }
-    p.Update(!(fault == 2 && tick >= 70), f, tick * 20, route_mode == 14);
+    // 在冲刺中插入位置跳变、航向偏差或场控禁用，实际轮位不跟着假读数变化。
+    auto input = f;
+    if (fault >= 22 && !injected && v.rolling.phase == 3 && l > 400 && r > 400)
+      injected = tick;
+    if (injected && ((fault == 22 && tick == injected) || fault == 23)) {
+      input.position.left_deg += 350;
+      input.position.right_deg += 350;
+    }
+    if (fault == 24 && tick == injected)
+      input.heading_deg += 18;
+    // 模拟挂住后持续偏航，或同样幅度的单帧跳变。
+    if (injected && (fault == 26 || (fault == 27 && tick == injected)))
+      input.heading_deg = -103;
+    p.Update(!(fault == 2 && tick >= 70) && !(fault == 25 && injected), input, tick * 20, route_mode == 14);
     const auto& info = p.Info().rolling;
     assert(p.Info().corner.state != drive::corner_state::running ||
            p.Info().motion == autonomous_motion::corner);
@@ -205,7 +250,8 @@ void Run(double response, double right_response, int fault = 0) {
       joined_distance_checked = true;
     }
     assert(std::abs(p.Info().left_mV) <= 12000 && std::abs(p.Info().right_mV) <= 12000);
-    assert(std::fabs(info.left_target_rpm) <= 540 + 1e-6 && std::fabs(info.right_target_rpm) <= 540 + 1e-6);
+    const double speed_limit = route_mode >= 18 ? 600 : 540;
+    assert(std::fabs(info.left_target_rpm) <= speed_limit + 1e-6 && std::fabs(info.right_target_rpm) <= speed_limit + 1e-6);
     assert(info.completed_turns <= info.total_turns);
     if ((route_mode == 0 || route_mode == 4 || route_mode == 5 || route_mode >= 7) && p.Info().active)
       assert(p.Info().step == 0);  // 整批完成才推进命令表，中间不另启控制器。
@@ -215,8 +261,8 @@ void Run(double response, double right_response, int fault = 0) {
     if (previous != 2 && info.phase == 2) {
       if (route_mode == 15 && turns == 0) assert(info.distance_mm >= 120);
       ++turns;
-      if (route_mode == 17) {
-        assert(info.distance_mm <= -300 && info.measured_entry_mm_s < 0);
+      if (route_mode >= 17) {
+        assert(info.distance_mm <= (route_mode >= 18 ? -230 : -300) && info.measured_entry_mm_s < 0);
         assert(std::fabs(info.measured_entry_mm_s) <= 150 * 1.15);
       } else
         assert(info.center_rpm > 0);
@@ -226,9 +272,10 @@ void Run(double response, double right_response, int fault = 0) {
       assert(info.center_rpm > 0);
     }
     if (info.phase == 2 && info.state == drive::rolling_state::running) {
-      if (route_mode == 17) {
+      if (route_mode >= 17) {
         const double actual_center = (l + r) / 2;
-        if (previous_center <= 0 && actual_center > 0 && r < l && !f.stopped)
+        const bool correct_turn = route_mode >= 18 ? r > l : r < l;
+        if (previous_center <= 0 && actual_center > 0 && correct_turn && !f.stopped)
           crossed_while_turning = true;
       } else
         assert(info.center_rpm > 0 && (info.distance_mm <= 5 || !f.stopped));
@@ -240,12 +287,53 @@ void Run(double response, double right_response, int fault = 0) {
       "Rolling route%d lag%.2f/%.2f fault%d: %s turns%d exits%d t%.0f pose(%.1f,%.1f,%.2f) size%.1f/%.1f\n",
       route_mode, response, right_response, fault, p.Info().status, turns, exits, p.Info().time_ms, x, y,
       anchored ? pose.heading_deg : f.heading_deg, hi_x - lo_x, hi_y - lo_y);
-  if (route_mode == 17) {
+  if (fault == 19) {
+    assert(injected && route_mode == 18 && p.Info().rolling.goal_contact);
+    assert(p.Info().finished && p.Info().result == route_result::done && !std::strcmp(p.Info().status, "GOAL STOP"));
+    assert(p.Info().time_ms - injected * 20 >= 100 && p.Info().time_ms - injected * 20 <= 140);
+    assert(!p.Info().left_mV && !p.Info().right_mV);
+    return;
+  }
+  if (goal_sprint_ms > 0) {
+    const auto& end = p.Info();
+    assert(end.finished && !end.left_mV && !end.right_mV);
+    if (fault == 23) {
+      assert(injected && !std::strcmp(end.status, "POSITION JUMP"));
+    } else if (fault == 25) {
+      assert(injected && end.result == route_result::cancelled);
+    } else if (fault == 26) {
+      assert(injected && end.result == route_result::error && !std::strcmp(end.status, "GOAL YAW"));
+      assert(end.time_ms == injected * 20 + 100);
+    } else if (goal_sprint_ms == 200) {
+      assert(!std::strcmp(end.status, "GOAL TIME"));
+    } else {
+      assert(end.result == route_result::done && !end.rolling.goal_contact);
+      assert(end.rolling.segment_remaining_mm <= 0 && end.rolling.segment_remaining_mm > -25);
+      if (fault == 21) assert(end.rolling.feedforward_only_ms == 40);
+      if (fault == 22) assert(end.rolling.deferred_positions == 1);
+      if (fault == 24) assert(end.rolling.peak_exit_error_deg > 15);
+    }
+    return;
+  }
+  if (fault == 20 || fault == 21) {
+    assert(injected && p.Info().rolling.bridged_samples == 1);
+    if (fault == 21) {
+      assert(p.Info().result == route_result::error && !std::strcmp(p.Info().status, "SPEED ERR"));
+      assert(p.Info().time_ms == (injected + 1) * 20 && !p.Info().left_mV && !p.Info().right_mV);
+      return;
+    }
+  }
+  if (route_mode == 17 || route_mode == 18) {
+    assert(!p.Info().rolling.goal_contact);
     const double rad = 3.141592653589793 / 180;
-    const double target_x = -300 * std::cos(turn_deg * rad) + 600 * std::cos(77 * rad);
-    const double target_y = -300 * std::sin(turn_deg * rad) + 600 * std::sin(77 * rad);
+    const double before = route_mode == 18 ? -230 : -300, after = route_mode == 18 ? 1400 : 600;
+    const double heading = route_mode == 18 ? -78 : 77;
+    const double target_x = before * std::cos(turn_deg * rad) + after * std::cos(heading * rad);
+    const double target_y = before * std::sin(turn_deg * rad) + after * std::sin(heading * rad);
     assert(p.Info().result == route_result::done && turns == 1 && exits == 1 && crossed_while_turning);
-    assert(std::hypot(x - target_x, y - target_y) <= 5 && std::fabs(f.heading_deg - 77) <= 1.5);
+    assert(std::hypot(x - target_x, y - target_y) <= 5 && std::fabs(f.heading_deg - heading) <= 1.5);
+    assert(std::fabs(p.Info().rolling.exit_rate_deg_s) <= t.minimum_rate_deg_s);
+    assert(p.Info().rolling.peak_exit_error_deg <= c.max_heading_error_deg);
     return;
   }
   if (route_mode == 16) {
@@ -300,6 +388,15 @@ void Run(double response, double right_response, int fault = 0) {
     assert(p.Info().finished && p.Info().result != route_result::done);
   }
   assert(p.Info().left_mV == 0 && p.Info().right_mV == 0);
+  if (fault == 5 || fault == 7) {
+    const auto& fault_info = p.Info().rolling.speed_fault;
+    assert(p.Info().motion == autonomous_motion::rolling && std::strcmp(p.Info().status, "SPEED ERR") == 0);
+    assert(fault_info.reason && std::strcmp(fault_info.reason, fault == 5 ? "INVALID" : "STALE") == 0);
+    assert(fault_info.sequence == f.velocity.sequence);
+    if (fault == 5)
+      assert(fault_info.quality.dt_ms == 20 && fault_info.quality.right.jump_mask == 4 &&
+             fault_info.quality.right.raw_rpm[2] == 758);
+  }
   if (route_mode >= 11) {
     assert(std::strcmp(p.Info().status, "TIMEOUT") == 0);
     if (route_mode == 12)
@@ -320,6 +417,24 @@ void Run(double response, double right_response, int fault = 0) {
     assert(std::strcmp(p.Info().status, "CONTROL OWNER") == 0);
 }
 int main() {
+  turn_deg = -120;
+  route_mode = 19;
+  Run(.25, .25, 19);
+  route_mode = 18;
+  goal_sprint_ms = 1800;
+  for (int fault : {0, 19, 21, 22, 23, 24, 25, 26, 27})
+    Run(.25, .25, fault);
+  goal_sprint_ms = 200;
+  Run(.25, .25);
+  goal_sprint_ms = 0;
+  for (int fault : {19, 20, 21})
+    Run(.25, .25, fault);
+  for (double h : {-107.71, -120.30}) {
+    turn_deg = h;
+    for (double left : {.12, .25})
+      for (double right : {.12, .25})
+        Run(left, right);
+  }
   route_mode = 17;
   for (double h : {114., 115., 116.}) {
     turn_deg = h;
@@ -358,7 +473,7 @@ int main() {
   }
   Run(.25, .25, 1);
   Run(.25, .25, 2);
-  for (int fault : {3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18})
+  for (int fault : {3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18})
     Run(.25, .25, fault);
   for (int mode : {1, 2}) {
     route_mode = mode;

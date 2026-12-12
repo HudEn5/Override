@@ -45,13 +45,19 @@ inline const char* StartStatus(const straight_feedback& frame) {
   return frame.stopped ? nullptr : "MOVING";
 }
 
-struct straight_speed_fault {
+// 直行和移动转向共用故障快照，保留停机前控制器实际读到的那帧。
+struct speed_fault_info {
   const char* reason = nullptr;
   unsigned sequence = 0;
   speed_sample_quality quality;
+  void Capture(const straight_feedback& frame, const char* cause) {
+    reason = cause;
+    sequence = frame.velocity.sequence;
+    quality = frame.quality;
+  }
 };
 struct straight_info {
-  straight_speed_fault speed_fault;  // 锁存故障当拍，低频回传仍能读到原始判据。
+  speed_fault_info speed_fault;
   straight_state state = straight_state::idle;
   const char* status = "READY";
   int left_mV = 0, right_mV = 0;
@@ -100,7 +106,7 @@ class straight_controller {
   bool StartDriveStraight(double distance_mm, double maximum_rpm) {
     if (info.state == straight_state::running)
       return false;
-    info.speed_fault = straight_speed_fault();
+    info.speed_fault = speed_fault_info();
     if (!configured || !std::isfinite(distance_mm) || !std::isfinite(maximum_rpm) || maximum_rpm <= 0 ||
         maximum_rpm > 600 || !std::isfinite(config.max_heading_speed_fraction) ||
         config.max_heading_speed_fraction < 0 || config.max_heading_speed_fraction > 1)
@@ -160,6 +166,9 @@ class straight_controller {
       }
     }
     const double yaw = config.heading_enabled ? Heading.Info().correction_mV : 0;
+    // 控制周期比测速周期短。停车这拍即使还没有新测速，也要清掉上一拍的补偿电压。
+    if (target == 0)
+      Velocity.ResetControl();
     if (!Velocity.ApplyPID(target - yaw / Velocity.Slope(true, target),
                            target + yaw / Velocity.Slope(false, target), feedback.velocity, now, info.left_mV,
                            info.right_mV)) {
@@ -198,12 +207,8 @@ class straight_controller {
       return Fail("CLOCK ERR");
     if (!feedback.motors_online)
       return Fail("MOTOR OFF");
-    if (!Velocity.Fresh(now)) {
-      const auto& v = feedback.velocity;
-      const bool valid = v.valid && std::isfinite(v.time_ms) && v.time_ms >= 0 &&
-                         std::isfinite(v.left_rpm) && std::isfinite(v.right_rpm);
-      return SpeedFault(valid ? "STALE" : "INVALID");
-    }
+    if (!Velocity.Fresh(now))
+      return SpeedFault(feedback.velocity.Valid() ? "STALE" : "INVALID");
     if (!feedback.position.valid || !std::isfinite(feedback.position.left_deg) ||
         !std::isfinite(feedback.position.right_deg))
       return Fail("POSITION ERR");
@@ -212,9 +217,7 @@ class straight_controller {
     return true;
   }
   bool SpeedFault(const char* reason) {
-    info.speed_fault.reason = reason;
-    info.speed_fault.sequence = feedback.velocity.sequence;
-    info.speed_fault.quality = feedback.quality;
+    info.speed_fault.Capture(feedback, reason);
     return Fail("SPEED ERR");
   }
   void StopOutput() {

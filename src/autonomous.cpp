@@ -1,4 +1,41 @@
 #include "autonomous.h"
+#include <cstring>
+
+namespace {
+// 放料顺序：降臂、等手臂、（可选）等夹爪、开爪。回零、调姿等独立动作不启用接触完成。
+bool IsPlacementSequence(const route::command* lift, const route::command* end) {
+  auto next = lift + 1;
+  if (next == end || next->kind != route::action::mechanism_wait ||
+      next->mechanism_channel != mechanism::channel::arm)
+    return false;
+  ++next;
+  if (next != end && next->kind == route::action::mechanism_wait &&
+      next->mechanism_channel == mechanism::channel::claw)
+    ++next;
+  return next != end && next->kind == route::action::mechanism_start &&
+         next->mechanism_channel == mechanism::channel::claw &&
+         next->mechanism_request.kind == mechanism::operation::claw_open;
+}
+}  // 命名空间
+
+// 每拍统计取件慢进的启停、沿行驶方向的平均电压和速度峰值。
+void approach_info::Observe(unsigned current_step, double distance_mm, const drive::straight_info& drive,
+                            const drive::velocity_feedback& speed, bool done) {
+  if (step != current_step) {
+    *this = approach_info();
+    step = current_step;
+  }
+  const int voltage = (drive.left_mV + drive.right_mV) / 2 * (distance_mm < 0 ? -1 : 1);
+  if (voltage && !powered)
+    ++starts;
+  powered = voltage != 0;
+  min_mV = std::min(min_mV, voltage);
+  max_mV = std::max(max_mV, voltage);
+  peak_rpm = std::max(peak_rpm, std::fabs((speed.left_rpm + speed.right_rpm) / 2));
+  peak_heading_deg = std::max(peak_heading_deg, std::fabs(drive.heading.error_deg));
+  elapsed_ms = drive.motion.elapsed_ms;
+  finished = done;
+}
 
 void autonomous_program::Update(bool permitted, const drive::straight_feedback& feedback, double now, bool rolling_test) {
   // 停车已经撤掉所有输出。持续使能时保留首次终态，直到下一次重新使能。
@@ -42,8 +79,12 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
     info.step = 0;
     ++info.run;
     info.handoff = push_handoff_info();
+    info.placement = placement_info();
+    info.approach = approach_info();
+    info.rolling_step = 0;
     info.elapsed_ms = route_started_at = -1;
     point_stage = point_phase::idle;
+    retrying_start = false;
     route_step_started = false;
     rolling_span = 1;
     rolling_to_pose = false;
@@ -53,6 +94,22 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
     info.status = "RUN";
   }
   previously_permitted = true;
+  if (info.active && preload_distance_deg > 0) {
+    const auto& arm = Mechanisms.Info().channels[static_cast<unsigned>(mechanism::channel::arm)];
+    const double center_deg = (frame.position.left_deg + frame.position.right_deg) * .5;
+    if (arm.action.kind != mechanism::operation::toggle_preload || arm.feedback.state != drive::motion_state::running)
+      preload_distance_deg = 0;
+    else if (!frame.position.valid || !std::isfinite(center_deg)) {
+      Mechanisms.ReleasePreload();
+      preload_distance_deg = 0;
+    } else if (info.motion == autonomous_motion::push) {
+      // 贴墙和制动期间持续更新起点。直行、原地转和移动转向共用左右轮平均行程。
+      wall_position_deg = center_deg;
+    } else if (center_deg - wall_position_deg >= preload_distance_deg) {
+      Mechanisms.ReleasePreload();
+      preload_distance_deg = 0;
+    }
+  }
   if (info.active && !Mechanisms.Update(now)) {
     FinishRoutine(Mechanisms.Info().fault);
     return;
@@ -87,7 +144,12 @@ void autonomous_program::Update(bool permitted, const drive::straight_feedback& 
       Cornering.UpdateCorner();
       break;
     case autonomous_motion::rolling:
+      info.rolling_step = info.step;
       Rolling.Update();
+      if (Rolling.Info().goal_contact) {
+        FinishRoutine("GOAL STOP", route_result::done);
+        return;
+      }
       break;
     case autonomous_motion::push:
       Pushing.Update();
@@ -123,17 +185,28 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
         FinishRoutine("TIMEOUT CONFIG");
         return;
       }
-      action_started_at = route_time;
+      if (!retrying_start)
+        action_started_at = route_time;
+      const double start_delay = route_time - action_started_at;
+      if (start_delay >= command.timeout_ms || start_delay > START_MOVING_RETRY_MS) {
+        FinishRoutine(start_delay >= command.timeout_ms ? "TIMEOUT" : "MOVING");
+        return;
+      }
       bool started = false;
       switch (command.kind) {
         case route::action::mechanism_start: {
           auto request = command.mechanism_request;
+          if (request.kind == mechanism::operation::lift_angle)
+            request.finish_on_contact = IsPlacementSequence(&command, commands.end());
           if (request.kind == mechanism::operation::preset)
             request.preset = command.preset;
           if (!Mechanisms.Start(command.mechanism_channel, request, command.timeout_ms, route_time)) {
             FinishRoutine(Mechanisms.Info().fault);
             return;
           }
+          if (request.kind == mechanism::operation::claw_open && info.placement.result &&
+              info.placement.open_delay_ms < 0)
+            info.placement.open_delay_ms = route_time - info.placement.finished_ms;
           ++info.step;
           continue;
         }
@@ -191,6 +264,8 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
               leg.entry_mm_s = next.entry_speed_mm_s;
               leg.timeout_ms = next.timeout_ms;
             }
+            // 连续转弯块按段独立计时，入口等待只扣第一段的预算。
+            legs[0].timeout_ms -= start_delay;
             started = StartRollingPath(legs, rolling_span);
           }
           break;
@@ -208,6 +283,8 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
                                          std::remainder(frame.heading_deg, 360.), 360.);
           if (leg.angle_deg == -180.) leg.angle_deg = 180.;
           leg.after_mm = command.after_mm;
+          leg.stop_at_goal = command.stop_at_goal;
+          leg.goal_sprint_ms = command.goal_sprint_ms;
           leg.entry_mm_s = command.entry_speed_mm_s;
           leg.maximum_rpm = command.maximum_rpm;
           leg.timeout_ms = command.timeout_ms;
@@ -258,6 +335,22 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
           break;
         case route::action::push:
           started = StartPushFor(command.duration_ms, command.volts, push_entry_rpm);
+          if (started && command.mechanism_request.kind == mechanism::operation::toggle_preload) {
+            const auto& motion = straight_settings.motion;
+            const double distance_deg = command.trigger_mm * 360. * motion.motor_revs_per_wheel_rev /
+                                        (3.141592653589793 * motion.wheel_diameter_mm);
+            if (!(command.volts < 0) || command.duration_ms <= 0 || !std::isfinite(distance_deg) || distance_deg <= 0 ||
+                !(command.mechanism_timeout_ms > 0 && command.mechanism_timeout_ms <= 3000)) {
+              FinishRoutine("TOGGLE CONFIG");
+              return;
+            }
+            if (!Mechanisms.Start(mechanism::channel::arm, command.mechanism_request,
+                                  command.mechanism_timeout_ms, route_time)) {
+              FinishRoutine(Mechanisms.Info().fault);
+              return;
+            }
+            preload_distance_deg = distance_deg;
+          }
           if (started && info.step > 0) {
             const auto& previous = commands.begin()[info.step - 1];
             if (previous.kind == route::action::straight && previous.push_handoff_mm > 0) {
@@ -289,9 +382,21 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
       if (!started) {
         if (!info.active)
           return;
-        FinishRoutine(ActiveStatus());
+        const char* status = ActiveStatus();
+        if (status && std::strcmp(status, "MOVING") == 0 && start_delay < START_MOVING_RETRY_MS) {
+          // 暂不占用底盘，也不触发随动作启动的机构。下一周期重新验证全部启动条件。
+          retrying_start = true;
+          trigger_pending = false;
+          info.motion = autonomous_motion::none;
+          info.status = "WAIT STOP";
+          info.waiting = true;
+          return;
+        }
+        FinishRoutine(status);
         return;
       }
+      retrying_start = false;
+      info.waiting = command.kind == route::action::mechanism_wait || command.kind == route::action::wait;
       route_step_started = true;
     }
     bool done = false;
@@ -303,6 +408,18 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
       done = Mechanisms.WaitFinished(command.mechanism_channel);
       if (arm_wait && !done && elapsed >= command.timeout_ms)
         done = Mechanisms.TimeoutArmWait();
+      if (arm_wait && done) {
+        const auto& arm = Mechanisms.Info().channels[static_cast<unsigned>(mechanism::channel::arm)];
+        if (arm.action.finish_on_contact) {
+          info.placement.wait_step = info.step;
+          info.placement.target_deg = arm.action.target;
+          info.placement.elapsed_ms = route_time - arm.started_ms;
+          info.placement.actual_deg = arm.feedback.arm_deg;
+          info.placement.finished_ms = route_time;
+          info.placement.open_delay_ms = -1;
+          info.placement.result = arm.feedback.reason;
+        }
+      }
     } else if (command.kind == route::action::wait) {
       info.status = "WAIT";
       done = route_time - wait_started >= command.duration_ms;
@@ -321,6 +438,8 @@ void autonomous_program::RunRoute(std::initializer_list<route::command> commands
         }
       } else if (command.kind == route::action::straight && command.push_handoff_mm > 0)
         done = done && frame.stopped;
+      if (command.kind == route::action::straight && command.maximum_rpm <= config::SLOW_APPROACH_RPM)
+        info.approach.Observe(info.step, command.distance_mm, Chassis.Info(), frame.velocity, done);
     }
     // 组合阶段不重置总计时；rolling块内由执行器逐命令计时。
     const bool rolling =
@@ -519,6 +638,7 @@ bool autonomous_program::OwnershipValid() const {
 }
 
 void autonomous_program::CancelAll(bool completed) {
+  preload_distance_deg = 0;
   trigger_pending = false;
   Mechanisms.Cancel(completed);
   Chassis.CancelDriveStraight();

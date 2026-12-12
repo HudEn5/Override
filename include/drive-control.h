@@ -49,6 +49,7 @@ struct feedback {
 struct encoder_quality {
   unsigned position_pair_mask = 0;  // 前后两帧都能读到位置。
   unsigned jump_mask = 0;           // 该电机差分转速非有限或超过量程。
+  double raw_rpm[4] = {};          // 未滤波的编码器差分转速，需结合位置掩码与采样间隔读取。
 };
 struct side_sample {
   encoder_quality encoder;
@@ -72,7 +73,7 @@ class velocity_sampler {
     const double dt = (time_ms - previous_time) / 1000.0;
     const bool interval_valid = std::isfinite(time_ms) && time_ms >= 0 && dt > 0 && dt <= 0.2;
     unsigned position_mask = 0;
-    double encoder_raw[4] = {};
+    auto& encoder_raw = result.encoder.raw_rpm;
     for (int i = 0; i < 4; ++i) {
       const unsigned bit = 1u << i;
       if (motors[i].online && motors[i].position_valid && std::isfinite(motors[i].position_deg))

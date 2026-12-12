@@ -43,6 +43,18 @@ void autonomous_program::RunRoutine() {
     case 9:
       RunRoute({Wait(std::numeric_limits<double>::infinity(), 100000)});
       break;
+    case 10:
+      RunRoute({DriveStraight(45, 20, 2500)}, pace::sprint);
+      break;
+    case 11:
+      RunRoute({DriveStraight(100, 45, 8000)}, pace::sprint);
+      break;
+    case 12:
+      RunRoute({DriveStraight(25, 20, 2500)}, pace::sprint);
+      break;
+    case 13:
+      RunRoute({DriveStraight(60, 45, 8000)}, pace::sprint);
+      break;
   }
 }
 struct fixture {
@@ -106,6 +118,17 @@ struct fixture {
   }
 };
 int main() {
+  // 原版和缩短后的取件慢进均应一次起步，避免短促的反向电压。
+  for (scenario = 10; scenario <= 13; ++scenario) {
+    fixture slow;
+    for (int i = 0; i < 150 && !slow.Program.Info().finished; ++i)
+      slow.Step();
+    const auto& approach = slow.Program.Info().approach;
+    assert(slow.Program.Info().result == route_result::done && approach.finished);
+    assert(approach.starts == 1 && approach.min_mV == 0 && approach.max_mV <= 2200);
+    assert(std::fabs(slow.Program.Info().drive.motion.remaining_mm) <= 5);
+  }
+  scenario = 0;
   fixture f;
   int wait_begin = -1, wait_end = -1;
   for (int i = 0; i < 3000 && !f.Program.Info().finished; ++i) {

@@ -55,6 +55,7 @@
 | `DriveTurnDrive(500, 90, 500, turn_mode::rolling, 150, 540, 5000)` | 直行/移动转向/直行，入角请求150mm/s，命令最多5秒 |
 | `PushFor(1000, 4.0, 3000)` | 4V向前推1秒，然后撤压确认停稳；包含停稳共最多3秒 |
 | `PushFor(350, -3.0, 2000)` | 车尾以 3 V 后推 350 ms 贴墙，随后撤压并确认轮速已降下来；时间和电压需按起推距离实测 |
+| `PushForToggle(600, -3.5, 1.5, 200, 2300, 3000)` | 底盘以 −3.5 V 倒推 600 ms，底盘超时 3000 ms。双臂同步下压，电压幅值最高 1.5 V。离墙后左右轮平均前进 200 mm 或自贴墙开始累计 2300 ms 即转为 hold。保持原零点，下一条抬臂指令可直接接管。 |
 | `Wait(200, 1000)` | 停车等待200ms，最多允许1秒 |
 
 ## 必填超时的含义
@@ -138,7 +139,13 @@ Swing 固定侧使用主动制动，受外力仍可能移动。PushFor 在 0～5
 
 直行报 `SPEED ERR` 时，在本轮原始 `.log` 里搜索 `DSF`。字段依次为回传序号、轮次、STEP、原因、故障采样序号、采样间隔（ms）、左/右有效位置对掩码、左/右差分跳变掩码。`INVALID` 表示当拍测速无效，`STALE` 表示新鲜度检查失败，`PID` 表示速度补偿计算失败。位置对掩码 15 表示四台电机的前后位置均有效；跳变掩码 0 表示没有超量程的有效对。按位值 1、2、4、8 分别对应各侧 F、M、BD、BU。
 
-DRA记录步骤/result（0空闲、1运行、2DONE、3取消、4故障），具体原因显示于遥控器；连续块完成后步号按命令数推进，内部进度看DRL的completed_turns/total_turns。DRL写rolling.csv，segment_remaining_mm为当前直段余量；旧DCR写corner.csv，remaining_mm为旧圆角全程余量。DVL记录速度环，DPO记录推算位姿。高速回传保持最多2Hz，不能据此排除短于采样间隔的停顿。
+DRA记录步骤/result（0空闲、1运行、2DONE、3取消、4故障），具体原因显示于遥控器；连续块完成后步号按命令数推进，内部进度看DRL的completed_turns/total_turns。DRL写rolling.csv，segment_remaining_mm为当前直段余量；旧DCR写corner.csv，remaining_mm为旧圆角全程余量。DVL记录速度环，DPO记录推算位姿。高速底盘完整回传保持最多2Hz，不能据此排除短于采样间隔的停顿。
+
+本地自动打开 LOG 后，`DPK` 另存到 `-pickup.csv`。翻 Toggle 的低位保持段和取件慢进段约每 200 ms 记录一次，切换步骤时保留末帧。按 `run` 和 `time_ms` 与原始回传对齐，`pickup_sequence` 是独立序号。场控连接或关闭 LOG 后停止记录。
+
+- `event=0` 是普通记录，`1` 是贴墙推靠结束，`2` 是下发闭爪指令，包括预装闭爪。STEP 表示当拍正在执行的动作，同拍启动转向时可能已经指向转向步骤。仅使用 `pose_valid=1` 的推算位姿。
+- `arm_samples` 是窗口内有效手臂读数的数量，为 0 时忽略角度。`left_deg/right_deg` 为最后一次有效读数，`peak_left_deg/peak_right_deg` 分别为两侧最高角度，`peak_time_ms` 为较高峰值首次出现的时刻。`min_arm_command_mV` 记录该窗口内最大下压指令，0 表示未下发负电压。
+- 原始日志的 `DAL` 中，`TOGGLE DOWN` 表示按路线电压下压。按两侧各自下行速度预估 30 ms 后的角度，取较低值，在 −3.0° 到 −3.6° 之间线性减压（`TOGGLE SOFT`）。预估或实际达到 −3.6° 时暂时 hold（`LOW PAUSE`）。若实际达到 −3.6°，两侧均回到 −3.0° 及以上才恢复下压。以上切换均不阻塞底盘。走够距离后显示 `LOW HOLD`，达到预紧时限显示 `LOW TIMER`。低于 −4° 仍触发异常行程保护。
 
 
 ## MoveToPoint与Swing分项实车验证

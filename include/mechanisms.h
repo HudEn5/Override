@@ -16,7 +16,10 @@ struct lift_info {
   state result = state::idle;
   const char* status = "NO ZERO";
   const char* command_status = "READY";
+  const char* sensor_fault = nullptr;  // 锁存异常当拍的输入，避免回传时只看到上一帧有效角度。
+  double fault_left_deg_s = 0, fault_right_deg_s = 0;
   bool homed = false;
+  bool feedback_valid = false;  // 仅当本拍实际刷新了两侧编码器时纳入采样。
   double left_deg = 0, right_deg = 0, target_deg = 0;
   double elapsed_ms = 0;
   double reference_deg_s = 0, measured_deg_s = 0;
@@ -138,7 +141,8 @@ struct lift_config {
   // 两台电机共轴，所有角度均为相对零点的电机输出轴角度。
   double minimum_deg = 0, maximum_deg = 600;
   int up_mV = 12000;  // 定电压抬升，主程序沿用手控上升电压。
-  double up_capture_offset_deg = 2, up_tolerance_deg = 5, up_capture_lead_ms = 50;
+  // 上浮容差只用于停稳验收。抬升仍按原来的 5° 上边界提前撤压。
+  double up_capture_offset_deg = 2, up_tolerance_deg = 8, up_capture_lead_ms = 50;
   // 下降闭环保留原来的电压与过冲修正。
   int up_cruise_mV = 5000, up_approach_mV = 5000;
   int up_stall_assist_mV = 1000;  // 下降过冲后向上修正的补力。
@@ -146,6 +150,9 @@ struct lift_config {
   int maximum_up_mV = 6000, maximum_down_mV = 2500;
   double max_up_deg_s = 80, max_down_deg_s = 60;
   double approach_deg = 18, velocity_kP = 29, rate_filter_ms = 35;
+  // 放料时持续下压，两个编码器在确认时间内都没有明显位移才算受阻。
+  double contact_confirm_ms = 120, contact_motion_deg = 0.6;
+  double limit_margin_deg = 2;  // 行程两端的位置保护余量，独立于正常到位容差。
   double tolerance_deg = 2, stopped_deg_s = 8, settle_ms = 200;
   double down_to_height_settle_ms = 120;  // 降到非零放料高度时的稳定确认时间。
   // 进内层窗口后由电机 hold 接管，留时间吸收皮筋回弹。
@@ -183,6 +190,7 @@ class lift_controller {
 
   void observe(const feedback& frame, bool permitted, double time_ms) {
     data = frame;
+    value.feedback_valid = false;
     allowed = permitted;
     const double gap = have_frame ? time_ms - now : 0;
     value.control_dt_ms = gap;
@@ -196,31 +204,45 @@ class lift_controller {
       value.homed = false;
       return;
     }
-    if (!valid_feedback()) {
+    if (const char* fault = feedback_fault()) {
       if (!allowed)
         cancel();
-      else if (busy())
+      else if (busy()) {
+        record_sensor_fault(fault);
         pause_for_sensor();
+      } else if (hold_zero && at_target()) {
+        value.left_mV = value.right_mV = 0;
+        if (sensor_bad_since < 0)
+          sensor_bad_since = now;
+        if (now - sensor_bad_since >= config.sensor_grace_ms)
+          fail("ARM SENSOR");
+      }
       return;
     }
-    if (sensor_bad_since >= 0)
+    if (sensor_bad_since >= 0 && busy()) {
       value.measured_deg_s = 0.5 * data.left_deg_s + 0.5 * data.right_deg_s;
+      value.sensor_fault = nullptr;
+    }
     sensor_bad_since = -1;
     value.left_deg = data.left_deg - zero_left;
     value.right_deg = data.right_deg - zero_right;
+    value.feedback_valid = true;
     if (!allowed) {
+      preload_recovery = false;
       cancel();
       return;
     }
     if (busy())
       update();
+    else if (hold_zero && at_target())
+      maintain_zero();
   }
 
   // startup=true 仅由主循环在上电首次有效反馈时调用；当前位置作为相对零点，不找机械限位。
   bool zero_here(bool startup = false) {
     if (busy())
       return false;
-    if (!have_frame || !clock_valid || !valid_feedback() || !valid_config() ||
+    if (!have_frame || !clock_valid || feedback_fault() || !valid_config() ||
         (!startup && (!allowed || !stopped())))
       return false;
     zero_left = data.left_deg;
@@ -232,7 +254,8 @@ class lift_controller {
   }
 
   // 绝对目标相对于本次 zero_here 的参考；忙时拒绝覆盖，显式 cancel 后才能换目标。
-  bool LiftTo(double target_deg, double timeout_ms) {
+  bool LiftTo(double target_deg, double timeout_ms, bool finish_on_contact = false, bool keep_low = false,
+              int down_preload_mV = 0) {
     if (busy())
       return false;
     value.height_requested = value.height_mapped = false;
@@ -242,15 +265,31 @@ class lift_controller {
       return fail("TIMEOUT CONFIG");
     if (!allowed)
       return fail("DISABLED");
-    if (!have_frame || !clock_valid || !valid_feedback())
+    value.sensor_fault = nullptr;
+    if (const char* fault = feedback_fault()) {
+      record_sensor_fault(fault);
       return fail("ARM SENSOR");
+    }
     if (!value.homed)
       return fail("NO ZERO");
     if (!std::isfinite(target_deg) || target_deg < config.minimum_deg || target_deg > config.maximum_deg)
       return fail("TARGET LIMIT");
+    if (keep_low && target_deg != 0)
+      return fail("TARGET LIMIT");
+    if (down_preload_mV && (!keep_low || down_preload_mV < 0 ||
+                            down_preload_mV > std::min(1500, config.maximum_down_mV) || timeout_ms > 3000))
+      return fail("TOGGLE CONFIG");
+    preload_mV = down_preload_mV;
+    preload_paused = false;
+    hold_zero = keep_low;
+    correction_since = -1;
     raising = target_deg > 0 && target_deg > std::min(value.left_deg, value.right_deg);
     settle_duration = !raising && target_deg > 0 && target_deg < value.position_deg() ? config.down_to_height_settle_ms
                                                                         : config.settle_ms;
+    contact_enabled = finish_on_contact && !raising && target_deg > 0 && target_deg < value.position_deg();
+    if (contact_enabled)
+      settle_duration = std::min(60., settle_duration);
+    contact_since = -1;
     value.target_deg = target_deg;
     value.result = state::running;
     value.status = "MOVING";
@@ -295,7 +334,23 @@ class lift_controller {
     value.target_deg = degrees;
     return accepted;
   }
+  void ReleasePreload() {
+    if (!preload_mV || !busy())
+      return;
+    preload_mV = 0;
+    // 预紧可能使传动略低于原始零位。下一次只允许向上退出这段余量。
+    preload_recovery = true;
+    hold_zero = false;
+    value.left_mV = value.right_mV = 0;
+    value.status = "LOW HOLD";
+    value.result = state::done;
+  }
   void cancel() {
+    // 下一条抬臂命令可以直接接管预紧，此时编码器可能仍在正常下限以下。
+    if (preload_mV && busy() && allowed)
+      preload_recovery = true;
+    preload_mV = 0;
+    hold_zero = false;
     if (busy()) {
       value.result = state::cancelled;
       value.status = "CANCEL";
@@ -319,9 +374,12 @@ class lift_controller {
                               config.velocity_kP,
                               config.rate_filter_ms,
                               config.tolerance_deg,
+                              config.limit_margin_deg,
                               config.stopped_deg_s,
                               config.settle_ms,
                               config.down_to_height_settle_ms,
+                              config.contact_confirm_ms,
+                              config.contact_motion_deg,
                               config.hold_capture_deg,
                               config.hold_recheck_ms,
                               config.hold_drift_deg,
@@ -337,7 +395,7 @@ class lift_controller {
            config.max_up_deg_s > 0 && config.max_down_deg_s > 0 && config.approach_deg > 0 &&
            config.velocity_kP > 0 && config.rate_filter_ms > 0 &&
            config.maximum_up_mV > 0 && config.maximum_up_mV <= 12000 && config.maximum_down_mV > 0 &&
-           config.maximum_down_mV <= 12000 && config.tolerance_deg > 0 && config.stopped_deg_s > 0 &&
+           config.maximum_down_mV <= 12000 && config.limit_margin_deg >= 0 && config.tolerance_deg > 0 && config.stopped_deg_s > 0 &&
            config.up_approach_mV >= 0 && config.up_approach_mV <= config.up_cruise_mV &&
            config.up_cruise_mV <= config.maximum_up_mV && config.up_mV > 0 && config.up_mV <= 12000 &&
            config.up_capture_offset_deg >= 0 && config.up_capture_offset_deg <= config.up_tolerance_deg &&
@@ -347,22 +405,35 @@ class lift_controller {
            config.down_approach_mV <= config.down_cruise_mV && config.down_cruise_mV <= config.maximum_down_mV &&
            config.hold_capture_deg > 0 && config.hold_capture_deg <= config.tolerance_deg &&
            config.hold_recheck_ms > 0 && config.hold_drift_deg > 0 &&
+           config.contact_confirm_ms > 0 && config.contact_motion_deg > 0 &&
            config.settle_ms >= 0 && config.down_to_height_settle_ms >= 0 &&
            config.maximum_gap_ms > 0 && config.sensor_grace_ms >= 0 &&
            config.assist_delay_ms >= 0 && config.assist_ramp_ms > 0 && config.assist_progress_deg > 0 &&
            config.assist_minimum_mV > 0 && config.assist_minimum_mV <= 12000;
   }
-  bool valid_feedback() const {
-    return data.arm_online && data.arm_valid && std::isfinite(data.left_deg - zero_left) &&
-           std::isfinite(data.right_deg - zero_right) && std::isfinite(data.left_deg_s) &&
-           std::isfinite(data.right_deg_s) && std::fabs(data.left_deg_s) <= 720 &&
-           std::fabs(data.right_deg_s) <= 720;
+  const char* feedback_fault() const {
+    if (!have_frame) return "NO FRAME";
+    if (!clock_valid) return "CLOCK";
+    if (!data.arm_online) return "OFFLINE";
+    if (!std::isfinite(data.left_deg - zero_left)) return "L POSITION";
+    if (!std::isfinite(data.right_deg - zero_right)) return "R POSITION";
+    if (!std::isfinite(data.left_deg_s)) return "L SPEED";
+    if (!std::isfinite(data.right_deg_s)) return "R SPEED";
+    if (std::fabs(data.left_deg_s) > 720) return "L SPEED RANGE";
+    if (std::fabs(data.right_deg_s) > 720) return "R SPEED RANGE";
+    return data.arm_valid ? nullptr : "INVALID FRAME";
+  }
+  void record_sensor_fault(const char* reason) {
+    value.sensor_fault = reason;
+    value.fault_left_deg_s = data.left_deg_s;
+    value.fault_right_deg_s = data.right_deg_s;
   }
   bool stopped() const {
     return std::fabs(data.left_deg_s) <= config.stopped_deg_s &&
            std::fabs(data.right_deg_s) <= config.stopped_deg_s;
   }
   void pause_for_sensor() {
+    contact_since = -1;
     if (sensor_bad_since < 0)
       sensor_bad_since = now;
     value.elapsed_ms = now - started;
@@ -428,17 +499,18 @@ class lift_controller {
     const double low = std::min(value.left_deg, value.right_deg);
     const double high = std::max(value.left_deg, value.right_deg);
     const double upper = std::min(config.maximum_deg, value.target_deg + config.up_tolerance_deg);
-    const double capture = std::min(upper, value.target_deg + config.up_capture_offset_deg);
+    const double brake_at = std::min(upper, value.target_deg + 5.);
+    const double capture = std::min(brake_at, value.target_deg + config.up_capture_offset_deg);
     const bool in_window = low >= value.target_deg && high <= upper;
     const bool quiet = stopped();
     // 已越过目标时，速度较高则提前切入 hold，给惯性留出上边界余量。
     const double travel = std::max(data.left_deg_s, data.right_deg_s) * config.up_capture_lead_ms / 1000;
-    const bool approach_upper = in_window && high + travel >= upper;
-    if (hold_started < 0 && (low >= capture || high >= upper || (in_window && quiet) || approach_upper))
+    const bool approach_upper = in_window && high + travel >= brake_at;
+    if (hold_started < 0 && (low >= capture || high >= brake_at || (in_window && quiet) || approach_upper))
       hold_started = now;
     // 等回弹结束再补抬。高侧达到上边界时停止施加电压，由原 timeout 收尾。
     if (hold_started >= 0 && now - hold_started >= config.hold_recheck_ms &&
-        quiet && low < value.target_deg && high < upper)
+        quiet && low < value.target_deg && high < brake_at)
       hold_started = -1;
     if (hold_started >= 0) {
       value.left_mV = value.right_mV = 0;
@@ -450,12 +522,39 @@ class lift_controller {
       track_settle(false);
     }
   }
+  // 翻 Toggle 时由电机 hold 保持低位。回弹超过外圈才短时补压，任一侧触底就撤压。
+  void maintain_zero() {
+    const double high = std::max(value.left_deg, value.right_deg);
+    if (std::min(value.left_deg, value.right_deg) < config.minimum_deg - config.limit_margin_deg ||
+        high > config.maximum_deg + config.limit_margin_deg) {
+      fail("POSITION LIMIT");
+      return;
+    }
+    if (high <= config.hold_capture_deg)
+      correction_since = -1;
+    else if (high > config.tolerance_deg && correction_since < 0)
+      correction_since = now;
+    // 同一次回弹只补压一次，超时后原位保持，回到低位才允许再次补压。
+    const bool trim = correction_since >= 0 && now - correction_since < config.hold_recheck_ms;
+    value.left_mV = value.right_mV = trim ? voltage(-config.down_approach_mV) : 0;
+    value.status = trim ? "LOW TRIM" : "LOW HOLD";
+  }
   void update_lower() {
+    if (hold_zero) {
+      const double high = std::max(value.left_deg, value.right_deg);
+      if (high <= config.tolerance_deg) {
+        const bool low = high <= config.hold_capture_deg;
+        value.left_mV = value.right_mV = low ? 0 : voltage(-config.down_approach_mV);
+        value.status = low ? "SETTLING" : "LOW TRIM";
+        track_settle(low);
+        return;
+      }
+    }
     const double error = value.target_deg - value.position_deg();
     const double remaining_deg = std::fabs(error);
     const bool in_window = remaining_deg <= config.tolerance_deg;
-    const bool capture = remaining_deg <= config.hold_capture_deg ||
-                         (in_window && (value.target_deg == 0 || stopped()));
+    const bool capture = !hold_zero && (remaining_deg <= config.hold_capture_deg ||
+                         (in_window && (contact_enabled || value.target_deg == 0 || stopped())));
     if (hold_started < 0 && capture)
       hold_started = now;
     if (hold_started >= 0 && (in_window || now - hold_started < config.hold_recheck_ms)) {
@@ -481,20 +580,68 @@ class lift_controller {
       value.left_mV = value.right_mV = voltage(raw);
     }
     apply_upward_assist(remaining_deg);
+    if (contact_enabled)
+      check_placement_contact(error);
+  }
+  void check_placement_contact(double error) {
+    // 跳过启动间隙。用两侧编码器的实际位移判断，瞬时转速波动不重置确认时间。
+    if (value.elapsed_ms < 80 || error >= -config.tolerance_deg || value.left_mV >= 0 || value.right_mV >= 0) {
+      contact_since = -1;
+      return;
+    }
+    if (contact_since < 0 || std::fabs(value.left_deg - contact_left_deg) > config.contact_motion_deg ||
+        std::fabs(value.right_deg - contact_right_deg) > config.contact_motion_deg) {
+      contact_since = now;
+      contact_left_deg = value.left_deg;
+      contact_right_deg = value.right_deg;
+    } else if (now - contact_since >= config.contact_confirm_ms) {
+      value.left_mV = value.right_mV = 0;
+      value.reference_deg_s = 0;
+      value.result = state::done;
+      value.status = "CONTACT";
+    }
   }
   void update() {
     const double dt = now - previous_update;
     previous_update = now;
     value.elapsed_ms = now - started;
-    if (value.elapsed_ms > timeout) {
-      fail("TIMEOUT");
+    const double low = std::min(value.left_deg, value.right_deg);
+    const double lower_limit = config.minimum_deg - config.limit_margin_deg;
+    if (!raising || low >= lower_limit)
+      preload_recovery = false;
+    const double minimum = lower_limit - ((preload_mV || preload_recovery) ? config.limit_margin_deg : 0.);
+    if (low < minimum || std::max(value.left_deg, value.right_deg) > config.maximum_deg + config.limit_margin_deg) {
+      fail("POSITION LIMIT");
       return;
     }
-    if (value.left_deg < config.minimum_deg - config.tolerance_deg ||
-        value.right_deg < config.minimum_deg - config.tolerance_deg ||
-        value.left_deg > config.maximum_deg + config.tolerance_deg ||
-        value.right_deg > config.maximum_deg + config.tolerance_deg) {
-      fail("POSITION LIMIT");
+    if (preload_mV) {
+      // 翻筒预紧独立于平时的回零动作，短暂触底后仍可恢复下压。
+      value.reference_deg_s = 0;
+      value.measured_deg_s = .5 * data.left_deg_s + .5 * data.right_deg_s;
+      if (value.elapsed_ms >= timeout) {
+        ReleasePreload();
+        value.status = "LOW TIMER";
+        return;
+      }
+      // 分侧预估 30 ms 内的下行量，取余量较小的一侧。回弹时不提前放宽电压。
+      constexpr double lead_s = 0.030;
+      const double projected = std::min(value.left_deg + std::min(0., data.left_deg_s) * lead_s,
+                                        value.right_deg + std::min(0., data.right_deg_s) * lead_s);
+      const double pause_deg = minimum + 0.4;
+      constexpr double taper_deg = 0.6;
+      // 预计到 -3.0° 前给满预紧电压，接近 -3.6° 时线性减力。实际触底才锁定暂停。
+      if (low <= pause_deg)
+        preload_paused = true;
+      else if (low >= pause_deg + taper_deg)
+        preload_paused = false;
+      const double scale = std::max(0., std::min(1., (projected - pause_deg) / taper_deg));
+      const int down_mV = preload_paused ? 0 : static_cast<int>(std::round(preload_mV * scale));
+      value.left_mV = value.right_mV = -down_mV;
+      value.status = down_mV == 0 ? "LOW PAUSE" : down_mV < preload_mV ? "TOGGLE SOFT" : "TOGGLE DOWN";
+      return;
+    }
+    if (value.elapsed_ms > timeout) {
+      fail("TIMEOUT");
       return;
     }
     const double rate = 0.5 * data.left_deg_s + 0.5 * data.right_deg_s;
@@ -519,6 +666,13 @@ class lift_controller {
   feedback data;
   bool have_frame = false, allowed = false, clock_valid = false, raising = false;
   double now = 0, zero_left = 0, zero_right = 0, started = 0, timeout = 0, settle_started = -1;
+  bool contact_enabled = false;
+  bool hold_zero = false;
+  int preload_mV = 0;
+  bool preload_paused = false;
+  bool preload_recovery = false;
+  double correction_since = -1;
+  double contact_since = -1, contact_left_deg = 0, contact_right_deg = 0;
   double settle_left_deg = 0, settle_right_deg = 0, settle_duration = 0;
   double last_progress_ms = -1;
   double progress_deg[2] = {};
@@ -679,11 +833,18 @@ class lift_adapter : public mechanism::controller {
     Update(now);
     if (!have_frame || !std::isfinite(now) || now != observed_ms)
       return false;
+    if (action.kind == mechanism::operation::toggle_preload) {
+      if (!std::isfinite(action.volts) || action.volts < .001 || action.volts > 1.5) {
+        control.fault("TOGGLE CONFIG");
+        return false;
+      }
+      return control.LiftTo(0, timeout_ms, false, true, static_cast<int>(std::round(action.volts * 1000)));
+    }
     if (action.kind != mechanism::operation::lift_angle) {
       control.fault("LIFT ACTION");
       return false;
     }
-    return control.LiftTo(action.target, timeout_ms);
+    return control.LiftTo(action.target, timeout_ms, action.finish_on_contact, action.hold_zero);
   }
   void Update(double now) override {
     if (!have_frame || !std::isfinite(now) || now != observed_ms) {
@@ -700,11 +861,15 @@ class lift_adapter : public mechanism::controller {
     result.state = RouteState(control.info().result);
     result.reason = control.info().status;
     result.command.motor_mV = control.info().left_mV;
+    result.arm_deg = control.info().position_deg();
     result.command.stop = manual::stopping::hold;
     return result;
   }
   const lift_info& LiftInfo() const {
     return control.info();
+  }
+  void ReleasePreload() override {
+    control.ReleasePreload();
   }
   void Cancel() override {
     control.cancel();

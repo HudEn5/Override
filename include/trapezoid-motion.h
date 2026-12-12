@@ -140,6 +140,7 @@ struct trapezoid_config {
   double max_position_correction_rpm = 20;
   double minimum_settle_rpm = 15;  // 窗口外回调不再请求 1～4 rpm，避免长时间卡在静摩擦区。
   double braking_delay_ms = 200;   // 制动距离预留响应时间；调试初值，需实车验证。
+  bool smooth_approach = false;    // 慢进用连续的制动速度上限，避免临近停车窗口反复起停。
   double position_tolerance_mm = 5;
   double push_handoff_mm = 0;  // 规划结束后，允许从目标前方剩余的这段距离交给定时推靠。
   double velocity_tolerance_rpm = 5;
@@ -291,6 +292,11 @@ class trapezoid_motion {
           std::max(config.minimum_settle_rpm, std::min(config.max_position_correction_rpm,
                                                        config.position_kP * std::fabs(info.remaining_mm))));
       requested = info.remaining_mm > 0 ? magnitude : -magnitude;
+    } else if (config.smooth_approach) {
+      // 从 d = v·延迟 + v²/(2a) 反解上限。窗口外始终留有正的前进速度预算。
+      const double distance = (std::fabs(info.remaining_mm) - config.position_tolerance_mm) / mm_s_per_rpm;
+      const double delay = config.deceleration_rpm_s * config.braking_delay_ms / 1000;
+      requested = Clamp(requested, std::sqrt(delay * delay + 2 * config.deceleration_rpm_s * distance) - delay);
     } else {
       // 按实际剩余距离和实测速度提前减速，避免位置纠偏在减速段仍把目标维持在最高速。
       const double toward_goal =

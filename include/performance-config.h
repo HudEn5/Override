@@ -110,17 +110,21 @@ inline drive::turn_config AutoTurnControl(const drive::turn_config& baseline) {
 }
 // 五次放料路线的试车档。kA 按 kV × 响应时间估算，实际载荷下仍需标定。
 // 只在显式选择 sprint 的普通直行和原地转向中启用。
-inline drive::straight_config SprintStraightControl(drive::straight_config cfg) {
-  cfg.motion.acceleration_rpm_s = 1400;
-  cfg.motion.deceleration_rpm_s = 1150;
-  cfg.motion.braking_delay_ms = 35;
+constexpr double SLOW_APPROACH_RPM = 60;
+inline drive::straight_config SprintStraightControl(drive::straight_config cfg, double maximum_rpm = ROUTE_DRIVE_RPM) {
+  // 夹取慢进用约 100 ms 建立目标转速，避免在一两拍内给出全速起步的电压。
+  const bool slow = maximum_rpm <= SLOW_APPROACH_RPM;
+  cfg.motion.acceleration_rpm_s = slow ? maximum_rpm / .10 : 1400;
+  cfg.motion.deceleration_rpm_s = slow ? maximum_rpm / .10 : 1150;
+  cfg.motion.braking_delay_ms = slow ? 50 : 35;
+  cfg.motion.smooth_approach = slow;
   cfg.motion.position_kP = 2.0;
   cfg.pid.kP = 18;
   cfg.heading.kP = 650;
   cfg.heading.kD = 10;
   cfg.heading.max_correction_mV = 1500;
   for (auto* ff : {&cfg.left_forward, &cfg.right_forward, &cfg.left_reverse, &cfg.right_reverse})
-    ff->kA = ff->kV * .11;
+    ff->kA = ff->kV * (slow ? .03 : .11);
   return cfg;
 }
 inline drive::turn_config SprintTurnControl(drive::turn_config cfg) {

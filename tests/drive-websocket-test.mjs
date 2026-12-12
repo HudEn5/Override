@@ -2,6 +2,23 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { DriveLines, HEADER, MOTOR_HEADER, HEADING_HEADER, VELOCITY_HEADER, PROFILE_HEADER, QUALITY_HEADER, TURN_HEADER, TURN_PROFILE_HEADER, CORNER_HEADER, ROLLING_HEADER, TUNING_HEADER, ROUTE_HEADER, PUSH_HEADER } from '../scripts/monitor-drive-websocket.mjs';
 import { TeachPoints } from '../scripts/capture-teach.mjs';
+import { PICKUP_HEADER } from '../scripts/monitor-drive-websocket.mjs';
+
+const pickups = [];
+const pickupParser = new DriveLines(() => assert.fail('取件记录不能写入底盘速度表'));
+pickupParser.onPickup = row => pickups.push(row);
+const pickup = '7,1,12,8461,1,-52.2,83.2,-47.41,1,19,-0.6,1.0,3.4,2.5,8400,-650'.split(',');
+const pickupText = `#web#DPK,${pickup.join(',')}\r\nDPK,7,1,12\n`;
+for (let i = 0; i < pickupText.length; i += 3) pickupParser.push(pickupText.slice(i, i + 3));
+assert.equal(PICKUP_HEADER.split(',').length, pickup.length);
+assert.deepEqual(pickups, [pickup]);
+for (const [index, value] of [[4,'3'], [7,'NaN'], [8,'2'], [12,'-1'], [14,'8462'], [15,'12001']]) {
+  const invalid = [...pickup];
+  invalid[index] = value;
+  pickupParser.push(`DPK,${invalid.join(',')}\n`);
+}
+assert.equal(pickupParser.pickups, 1);
+assert.equal(pickupParser.malformed, 7);
 
 const teach = new TeachPoints();
 assert.equal(teach.push('#web#DWP,1,1,3,-2.0,4.0,'), null);

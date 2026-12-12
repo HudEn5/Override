@@ -28,6 +28,16 @@ void autonomous_program::RunRoutine() {
   else if (scenario == 6)
     RunRoute({ClawClose(30, 12, 2, 50), WaitMechanism(channel::claw, 100),
               Wait(200, 300), ClawOpen(30, 12, 100), WaitMechanism(channel::claw, 100)});
+  else if (scenario == 10 || scenario == 11)
+    RunRoute({HoldArmDown(scenario == 10 ? 2000 : 300), Wait(0, 1000), PushFor(600, -3.5, 3000),
+              LiftTo(50, 3000), WaitMechanism(channel::arm, 3000)});
+  else if (scenario == 12 || scenario == 13)
+    RunRoute({HoldArmDown(4000), Wait(0, 1000), PushForToggle(600, -3.5, 1.5, 200, 2300, 3000),
+              Wait(scenario == 12 ? 1800 : 0, 2500), LiftTo(50, 3000), WaitMechanism(channel::arm, 3000)});
+  else if (scenario == 8 || scenario == 9)
+    RunRoute({ClawClose(30, 12, 4, 300), LiftTo(65, 3000), WaitMechanism(channel::arm, 3000),
+              LiftTo(25, 3000), WaitMechanism(channel::arm, 3000),
+              scenario == 8 ? WaitMechanism(channel::claw, 500) : Wait(10, 500), ClawOpen(30, 12, 300)});
   else if (scenario == 7)
     RunRoute({ClawClose(30, 12, 4, 100), WaitMechanism(channel::claw, 100),
               LiftTo(100, 100), WaitMechanism(channel::arm, 100), Wait(200, 300),
@@ -47,6 +57,7 @@ struct robot {
   double left_rpm = 0, right_rpm = 0, arm_deg = 0, arm_rate = 0;
   int now = 0;
   bool claw_online = true, arm_online = true, overlap = false, drive_before_close = false;
+  bool block_descent = false;
   bool saw_12 = false, saw_6 = false, saw_open = false;
   robot() {
     drive::straight_config straight;
@@ -85,6 +96,10 @@ struct robot {
     frame.stopped = std::fabs(left_rpm) < 5 && std::fabs(right_rpm) < 5;
     arm_rate += (applied.arm_mV / 120.0 - arm_rate) * .2;
     arm_deg += arm_rate * .01;
+    if (block_descent && applied.arm_mV < 0 && arm_deg <= 45) {
+      arm_deg = 45;
+      arm_rate = 0;
+    }
     arm_frame.left_deg = arm_frame.right_deg = arm_deg;
     arm_frame.left_deg_s = arm_frame.right_deg_s = arm_rate;
     arm_frame.arm_online = arm_online;
@@ -230,6 +245,34 @@ int main() {
   grip_cancel.Tick(false);
   assert(grip_cancel.program.Info().result == route_result::cancelled && grip_cancel.applied.claw_mV == 0);
 
+  scenario = 8;
+  robot blocked;
+  blocked.block_descent = true;
+  while (blocked.arm_deg != 45 && blocked.now < 5000)
+    blocked.Tick();
+  assert(blocked.arm_deg == 45 && blocked.applied.arm_mV < 0);
+  const int touch_ms = blocked.now;
+  while (!blocked.saw_open && blocked.now < touch_ms + 300)
+    blocked.Tick();
+  assert(blocked.saw_open && blocked.applied.arm_mV == 0);
+  assert(blocked.now - touch_ms >= 100 && blocked.now - touch_ms <= 130);
+  assert(!std::strcmp(blocked.arm.LiftInfo().status, "CONTACT"));
+  blocked.Run();
+  const auto& placement = blocked.program.Info().placement;
+  assert(placement.wait_step == 4 && placement.target_deg == 25 && placement.elapsed_ms >= 180);
+  assert(placement.result && !std::strcmp(placement.result, "CONTACT"));
+  assert(placement.actual_deg == 45 && placement.open_delay_ms == 0);
+  assert(blocked.program.Info().mechanisms.arm_timeouts == 0 && blocked.program.Info().result == route_result::done);
+  robot clear;
+  clear.Run();
+  assert(clear.saw_open && !std::strcmp(clear.arm.LiftInfo().status, "DONE"));
+  assert(clear.program.Info().placement.result && !std::strcmp(clear.program.Info().placement.result, "DONE"));
+  scenario = 9;
+  robot ordinary;
+  ordinary.block_descent = true;
+  ordinary.Run();
+  assert(ordinary.program.Info().mechanisms.arm_timeouts == 1);
+  assert(!ordinary.program.Info().placement.result);
   scenario = 7;
   robot recovered;
   while (recovered.program.Info().mechanisms.arm_timeouts == 0 && recovered.now < 300)
@@ -240,6 +283,121 @@ int main() {
   const auto& end = recovered.program.Info();
   assert(end.result == route_result::done && end.mechanisms.arm_timeouts == 1 && recovered.saw_open);
   assert(recovered.arm.LiftInfo().left_deg >= 30 && recovered.arm.LiftInfo().right_deg >= 30);
+  scenario = 10;
+  robot toggle;
+  toggle.arm_deg = 1.8;
+  toggle.Tick();
+  assert(toggle.applied.arm_mV < 0 && toggle.program.Info().step == 2);
+  while (toggle.now < 600 && toggle.arm.LiftInfo().result == mechanisms::state::running)
+    toggle.Tick();
+  assert(toggle.arm.LiftInfo().result == mechanisms::state::done && toggle.arm_deg <= 1 && toggle.applied.arm_mV == 0);
+  assert(toggle.applied.arm_stop == manual::stopping::hold);
+  toggle.arm_deg = 2.5;
+  toggle.Tick();
+  assert(toggle.applied.arm_mV == -650);
+  toggle.arm_deg = .8;
+  toggle.Tick();
+  assert(toggle.applied.arm_mV == 0);
+  toggle.Run();
+  assert(toggle.program.Info().result == route_result::done && toggle.arm_deg >= 50);
+  // 回零受阻时照常贴墙。下一次抬臂可以提前接管，也可以在回零超时后启动。
+  for (int mode : {10, 11}) {
+    scenario = mode;
+    robot stuck;
+    stuck.arm_deg = 10;
+    stuck.block_descent = true;
+    for (int i = 0; i < 40; ++i)
+      stuck.Tick();
+    assert(stuck.program.Info().step == 2 && stuck.program.Info().left_mV == -3500);
+    if (mode == 11) assert(stuck.applied.arm_mV == 0);
+    stuck.Run();
+    assert(stuck.program.Info().result == route_result::done && stuck.arm_deg >= 50);
+    assert(stuck.program.Info().mechanisms.arm_timeouts == (mode == 11 ? 1u : 0u));
+  }
+  scenario = 10;
+  robot rebound;
+  for (int i = 0; i < 60; ++i) {
+    if (i >= 25)
+      rebound.arm_deg = 3;
+    rebound.Tick();
+    if (i == 26) assert(rebound.applied.arm_mV == -650);
+    if (i >= 50) assert(rebound.applied.arm_mV == 0 && rebound.program.Info().active);
+  }
+  rebound.Run();
+  assert(rebound.program.Info().result == route_result::done && rebound.arm_deg >= 50);
+  // 贴墙前的倒车不计入离墙行程，手臂在零位仍施加预紧，两轮差速只计平均前进量。
+  scenario = 12;
+  robot preload;
+  do {
+    preload.arm_deg = preload.arm_rate = 0;
+    preload.Tick();
+    assert(preload.applied.arm_mV == -1500);
+    if (preload.now == 10) assert(preload.program.Info().left_mV == -3500);
+  } while (preload.program.Info().step == 2 && preload.now < 1500);
+  assert(preload.program.Info().step == 3 && preload.frame.position.left_deg < 0);
+  const double deg_mm = 360 * 1.2 / (3.141592653589793 * 69.85);
+  preload.arm_deg = -3.2;
+  preload.arm_rate = 0;
+  preload.frame.position.left_deg += 240 * deg_mm;
+  preload.frame.position.right_deg += 150 * deg_mm;
+  preload.Tick();
+  assert(preload.applied.arm_mV < 0 && preload.applied.arm_mV > -1500);
+  preload.frame.position.right_deg += 20 * deg_mm;
+  preload.Tick();
+  assert(preload.applied.arm_mV == 0 && preload.applied.arm_stop == manual::stopping::hold);
+  preload.Run();
+  assert(preload.program.Info().result == route_result::done && preload.arm_deg >= 50);
+  robot timed;
+  for (int i = 0; i <= 230; ++i) {
+    timed.arm_deg = timed.arm_rate = 0;
+    timed.Tick();
+    assert(timed.applied.arm_mV == (i < 230 ? -1500 : 0));
+  }
+  assert(timed.program.Info().active && timed.program.Info().mechanisms.arm_timeouts == 0);
+  assert(std::strcmp(timed.arm.LiftInfo().status, "LOW TIMER") == 0);
+  robot disabled;
+  disabled.Tick();
+  disabled.Tick(false);
+  assert(disabled.applied.arm_mV == 0 && disabled.program.Info().result == route_result::cancelled);
+  scenario = 13;
+  robot compressed;
+  compressed.Tick();
+  compressed.arm_deg = -3.2;
+  compressed.Tick();
+  assert(compressed.applied.arm_mV == -750 && std::strcmp(compressed.arm.LiftInfo().status, "TOGGLE SOFT") == 0);
+  compressed.arm_deg = -3.65;
+  compressed.Tick();
+  assert(compressed.applied.arm_mV == 0 && compressed.program.Info().active);
+  assert(std::strcmp(compressed.arm.LiftInfo().status, "LOW PAUSE") == 0);
+  compressed.arm_deg = -3.2;
+  compressed.Tick();
+  assert(compressed.applied.arm_mV == 0);
+  compressed.arm_deg = -2.8;
+  compressed.Tick();
+  assert(compressed.applied.arm_mV == -1500);
+  compressed.arm_deg = -1.5;
+  compressed.Tick();
+  assert(compressed.applied.arm_mV == -1500);
+  // 复现贴墙时的压缩量，下一条抬臂命令在下压时限内直接接管。
+  while (compressed.now < 1500 && compressed.applied.arm_mV <= 0) {
+    compressed.arm_deg = -3.2;
+    compressed.arm_rate = 0;
+    compressed.Tick();
+  }
+  assert(compressed.applied.arm_mV == 12000);
+  compressed.Run();
+  assert(compressed.program.Info().result == route_result::done && compressed.arm_deg >= 50);
+  robot overtravel;
+  overtravel.Tick();
+  overtravel.arm_deg = -4.2;
+  overtravel.Tick();
+  assert(overtravel.applied.arm_mV == 0 && overtravel.program.Info().result == route_result::error);
+  robot takeover;
+  while (takeover.now < 1500 && takeover.applied.arm_mV <= 0) {
+    takeover.arm_deg = takeover.arm_rate = 0;
+    takeover.Tick();
+  }
+  assert(takeover.applied.arm_mV == 12000 && takeover.arm.LiftInfo().target_deg == 50);
 #endif
   std::puts(
       "Direct mechanisms passed: first-cycle close, imported sequence, overlap/join, limits, deadlines, "

@@ -56,12 +56,23 @@ void PrintMotion(unsigned int sequence, const test_info& test) {
 // 唯一串口打印线程。锁内只复制状态，所有格式化和外设访问都在锁外完成。
 void DriveTelemetry() {
   unsigned teach_batch = 0, teach_index = 0;
-  unsigned reported_route = 0, arm_timeout_run = 0, reported_arm_timeouts = 0;
+  unsigned reported_route = 0, diagnostic_run = 0, reported_arm_timeouts = 0;
   unsigned reported_arm_pulse = 0, handoff_run = 0, handoff_step = 0;
+  unsigned placement_step = 0, approach_step = ~0u;
+  double rolling_end_ms = -1;
   vex::timer teach_poll;
   while (true) {
     if (teach_poll.time(vex::msec) >= 100) {
       teach_poll.reset();
+      // 每次最多发一条短记录，时间戳取自主循环，离墙和闭爪单独留帧。
+      pickup_sample p;
+      if (PopPickupSample(p)) {
+        printf("DPK,%u,%u,%u,%.0f,%u,%.1f,%.1f,%.2f,%d,%u,%.1f,%.1f,%.1f,%.1f,%.0f,%d\n",
+               p.sequence, p.run, p.step, p.time_ms, p.event, p.pose.x_mm, p.pose.y_mm, p.pose.heading_deg,
+               p.pose.valid && !p.pose.needs_reset, p.samples, p.left, p.right, p.peak_left, p.peak_right,
+               p.peak_ms, p.min_arm_mV);
+        fflush(stdout);
+      }
       const auto point = ReadTeachPacket();
       if (point.index && (teach_batch != point.batch || teach_index != point.index)) {
         printf("DWP,%u,%u,%u,%.1f,%.1f,%.1f\n", point.batch, point.index, point.total,
@@ -98,9 +109,12 @@ void DriveTelemetry() {
         const auto& a = info.automatic;
         printf("DRA,%u,%.1f,%u,%u,%d,%d,%d,%d,%d\n", value.sequence, a.time_ms, a.run, a.step,
                static_cast<int>(a.motion), a.active, a.finished, a.waiting, static_cast<int>(a.result));
-        if (a.run != arm_timeout_run) {
-          arm_timeout_run = a.run;
+        if (a.run != diagnostic_run) {
+          diagnostic_run = a.run;
           reported_arm_timeouts = 0;
+          placement_step = 0;
+          rolling_end_ms = -1;
+          approach_step = ~0u;
         }
         if (a.mechanisms.arm_timeouts > reported_arm_timeouts) {
           reported_arm_timeouts = a.mechanisms.arm_timeouts;
@@ -115,9 +129,39 @@ void DriveTelemetry() {
         }
         const bool new_terminal = a.finished && a.run != reported_route;
         const auto& lift = info.lift;
+        // 只在本地 LOG 开启时按动作汇总，短于回传间隔的状态也能读到。
+        const auto& placement = a.placement;
+        if (info.local_selection && placement.result && placement.wait_step != placement_step &&
+            (placement.open_delay_ms >= 0 || new_terminal)) {
+          // 后两列是降臂完成时的实际角度、到下发开爪指令的间隔（-1 表示未下发）。
+          printf("DPL,%u,%u,%u,%.1f,%.1f,%s,%.2f,%.1f\n", value.sequence, a.run, placement.wait_step,
+                 placement.target_deg, placement.elapsed_ms, placement.result, placement.actual_deg,
+                 placement.open_delay_ms);
+          placement_step = placement.wait_step;
+        }
+        const auto& approach = a.approach;
+        if (info.local_selection && approach.finished && approach.step != approach_step) {
+          printf("DLS,%u,%u,%u,%.1f,%u,%d,%d,%.2f,%.2f\n", value.sequence, a.run, approach.step,
+                 approach.elapsed_ms, approach.starts, approach.min_mV, approach.max_mV,
+                 approach.peak_rpm, approach.peak_heading_deg);
+          approach_step = approach.step;
+        }
+        const auto& roll = a.rolling;
+        if (info.local_selection && roll.completed_turns && roll.time_ms != rolling_end_ms &&
+            (roll.state == drive::rolling_state::done || roll.state == drive::rolling_state::error)) {
+          printf("DRX,%u,%u,%u,%.2f,%.2f,%.1f\n", value.sequence, a.run, a.rolling_step,
+                 roll.exit_rate_deg_s, roll.peak_exit_error_deg, roll.last_10_mm_ms);
+          if (roll.bridged_samples || roll.goal_contact)
+            printf("DRG,%u,%u,%u,%u,%d,%.1f\n", value.sequence, a.run, a.rolling_step,
+                   roll.bridged_samples, roll.goal_contact, roll.segment_remaining_mm);
+          if (roll.deferred_positions || roll.feedforward_only_ms > 0)
+            printf("DGS,%u,%u,%u,%u,%.1f\n", value.sequence, a.run, a.rolling_step,
+                   roll.deferred_positions, roll.feedforward_only_ms);
+          rolling_end_ms = roll.time_ms;
+        }
         const auto& arm = a.mechanisms.channels[static_cast<int>(mechanism::channel::arm)];
         if (info.local_selection && a.run && arm.claimed &&
-            ((a.active && lift.result == mechanisms::state::running) || new_terminal)) {
+            ((a.active && (lift.result == mechanisms::state::running || arm.action.hold_zero)) || new_terminal)) {
           // 记录同一主循环快照中的左右角度、目标和实际发布的电压指令。
           printf("DAL,%u,%u,%u,%.1f,%.2f,%.2f,%.2f,%d,%s,%.1f,%.1f\n", value.sequence, a.run, a.step,
                  lift.elapsed_ms, lift.left_deg, lift.right_deg, lift.target_deg, info.output.arm_mV,
@@ -131,13 +175,23 @@ void DriveTelemetry() {
         if (new_terminal) {
           // 每轮只在原始日志记一次退出原因，沿用现有 LOG 开关与 DRA 格式。
           printf("DRE,%u,%u,%u,%d,%s\n", value.sequence, a.run, a.step, static_cast<int>(a.result), a.status);
-          const auto& fault = a.drive.speed_fault;
-          if (a.motion == autonomous_motion::straight && fault.reason) {
+          if (info.local_selection && lift.sensor_fault && lift.result == mechanisms::state::error) {
+            printf("DSA,%u,%u,%u,%s,%.1f,%.1f\n", value.sequence, a.run, a.step,
+                   lift.sensor_fault, lift.fault_left_deg_s, lift.fault_right_deg_s);
+          }
+          const bool rolling = a.motion == autonomous_motion::rolling;
+          const auto& fault = rolling ? a.rolling.speed_fault : a.drive.speed_fault;
+          if ((rolling || a.motion == autonomous_motion::straight) && fault.reason) {
             const auto& q = fault.quality;
             // 故障时实际被控制器读取的样本；原始日志每轮最多一条。
             printf("DSF,%u,%u,%u,%s,%u,%.1f,%u,%u,%u,%u\n", value.sequence, a.run, a.step, fault.reason,
                    fault.sequence, q.dt_ms, q.left.position_pair_mask, q.right.position_pair_mask,
                    q.left.jump_mask, q.right.jump_mask);
+            // 同一故障采样序号，依次为 LF、LM、LBD、LBU、RF、RM、RBD、RBU。
+            const auto& l = q.left.raw_rpm;
+            const auto& r = q.right.raw_rpm;
+            printf("DSE,%u,%u,%u,%u,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f,%.1f\n",
+                   value.sequence, a.run, a.step, fault.sequence, l[0], l[1], l[2], l[3], r[0], r[1], r[2], r[3]);
           }
           reported_route = a.run;
         }

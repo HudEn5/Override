@@ -220,6 +220,8 @@ struct command {
   double entry_speed_mm_s = 200;
   double via_heading_deg = 0, first_entry_mm_s = 0;
   bool single_turn_to_pose = false;
+  bool stop_at_goal = false;  // 绝对航向组合动作的出弯直线遇阻时结束整条路线。
+  double goal_sprint_ms = 0;  // 仅用于中场末段，0 保留常规控制和到点验收。
   turn_mode transition = turn_mode::stop;
   drive::pivot_side fixed_side = drive::pivot_side::none;
   mechanism::channel mechanism_channel = mechanism::channel::arm;
@@ -245,6 +247,11 @@ inline command LiftTo(double target_deg, double timeout_ms) {
   result.mechanism_channel = mechanism::channel::arm;
   result.mechanism_request.kind = mechanism::operation::lift_angle;
   result.mechanism_request.target = target_deg;
+  return result;
+}
+inline command HoldArmDown(double timeout_ms) {
+  command result = LiftTo(0, timeout_ms);
+  result.mechanism_request.hold_zero = true;
   return result;
 }
 // 电压大小和timeout必须显式指定，方向由Open/Close与硬件配置处理。
@@ -400,6 +407,17 @@ inline command PushFor(double milliseconds, double volts, double timeout_ms) {
   result.volts = volts;
   return result;
 }
+// 车尾贴墙时同步下压，离墙后的前进距离和预紧时间分别限幅。
+inline command PushForToggle(double milliseconds, double volts, double down_volts, double release_mm,
+                             double preload_timeout_ms, double timeout_ms) {
+  command result = PushFor(milliseconds, volts, timeout_ms);
+  result.mechanism_request.kind = mechanism::operation::toggle_preload;
+  result.mechanism_request.hold_zero = true;
+  result.mechanism_request.volts = down_volts;
+  result.trigger_mm = release_mm;
+  result.mechanism_timeout_ms = preload_timeout_ms;
+  return result;
+}
 }  // 路线动作命名空间
 
 enum class route_result { idle, running, done, cancelled, error };
@@ -414,8 +432,26 @@ struct push_handoff_info {
   double time_ms = 0, remaining_mm = 0, left_rpm = 0, right_rpm = 0;
   bool stopped = false;
 };
+// 锁存主循环中的短事件，低频串口读取时路线可能已执行到下一步。
+struct placement_info {
+  unsigned wait_step = 0;
+  double target_deg = 0, elapsed_ms = 0;
+  double actual_deg = 0, finished_ms = 0, open_delay_ms = -1;
+  const char* result = nullptr;
+};
+struct approach_info {
+  unsigned step = 0, starts = 0;
+  bool powered = false, finished = false;
+  int min_mV = 0, max_mV = 0;
+  double peak_rpm = 0, peak_heading_deg = 0, elapsed_ms = 0;
+  void Observe(unsigned current_step, double distance_mm, const drive::straight_info& drive,
+               const drive::velocity_feedback& speed, bool done);
+};
 struct autonomous_info {
   push_handoff_info handoff;
+  placement_info placement;
+  approach_info approach;
+  unsigned rolling_step = 0;
   mechanism::info mechanisms;
   bool active = false;
   bool finished = false;
@@ -482,7 +518,7 @@ class autonomous_program {
     if (!info.active || Busy())
       return false;
     info.motion = autonomous_motion::straight;
-    auto settings = route_pace == route::pace::sprint ? config::SprintStraightControl(straight_settings)
+    auto settings = route_pace == route::pace::sprint ? config::SprintStraightControl(straight_settings, maximum_rpm)
                                                       : straight_settings;
     settings.motion.push_handoff_mm = push_handoff_mm;
     Chassis.Configure(settings);
@@ -623,12 +659,15 @@ class autonomous_program {
   drive::corner_controller Cornering;
   drive::rolling_controller Rolling;
   drive::push_controller Pushing;
+  double preload_distance_deg = 0, wall_position_deg = 0;
   mechanism::scheduler Mechanisms;
   bool trigger_pending = false;
   route::command trigger_command{route::action::straight_trigger, 1};
   autonomous_info info;
   bool previously_permitted = false;
   bool waiting_ready = false;
+  static constexpr double START_MOVING_RETRY_MS = 400;  // 仅限路线动作入口，毫秒。
+  bool retrying_start = false;
   bool route_step_started = false;
   unsigned transfer_phase = 0, rolling_span = 1;
   double route_time = 0, route_started_at = -1, wait_started = 0, action_started_at = 0;

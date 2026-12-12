@@ -4,7 +4,66 @@
 #include <cstdio>
 #include <thread>
 
+static void CheckPickup() {
+  runtime_info v;
+  auto& a = v.automatic;
+  auto& arm = a.mechanisms.channels[0];
+  auto& claw = a.mechanisms.channels[1];
+  v.telemetry = v.local_selection = a.active = true;
+  v.lift.homed = v.lift.feedback_valid = v.pose.valid = true;
+  a.run = 1;
+  a.step = 11;
+  a.motion = autonomous_motion::push;
+  arm.claimed = arm.action.hold_zero = true;
+  pickup_sample p;
+  for (int ms = 0; ms <= 200; ms += 10) {
+    a.time_ms = ms;
+    v.lift.left_deg = ms == 80 ? 3.8 : .2;
+    v.lift.right_deg = ms == 90 ? 2.4 : .4;
+    v.output.arm_mV = ms == 100 ? -650 : 0;
+    PublishRuntimeInfo(v);
+  }
+  assert(PopPickupSample(p) && p.sequence == 1 && p.time_ms == 0);
+  assert(PopPickupSample(p) && p.sequence == 2 && p.time_ms == 200 && p.samples == 20);
+  assert(p.peak_left == 3.8 && p.peak_right == 2.4 && p.peak_ms == 80 && p.min_arm_mV == -650);
+  assert(p.left == .2 && p.right == .4 && !PopPickupSample(p));
+  a.motion = autonomous_motion::rolling;
+  a.step = 12;
+  a.time_ms = 210;
+  v.pose.heading_deg = -47.41;
+  PublishRuntimeInfo(v);
+  assert(PopPickupSample(p) && p.event == 1 && p.time_ms == 210 && p.pose.heading_deg == -47.41);
+  arm.action.hold_zero = false;
+  a.motion = autonomous_motion::straight;
+  a.approach.step = a.step = 27;
+  a.approach.elapsed_ms = 10;
+  a.time_ms = 220;
+  v.lift.feedback_valid = false;
+  PublishRuntimeInfo(v);
+  a.step = 31;
+  a.motion = autonomous_motion::turn;
+  a.time_ms = claw.started_ms = 230;
+  claw.claimed = true;
+  claw.action.kind = mechanism::operation::claw_close;
+  v.pose.x_mm = 772;
+  v.lift.feedback_valid = true;
+  PublishRuntimeInfo(v);
+  assert(PopPickupSample(p) && p.step == 27 && !p.samples && !p.event);
+  assert(PopPickupSample(p) && p.event == 2 && p.time_ms == 230 && p.pose.x_mm == 772 && p.samples == 1);
+  assert(!PopPickupSample(p));
+  a.time_ms = claw.started_ms = 240;
+  PublishRuntimeInfo(v);
+  v.telemetry = false;
+  PublishRuntimeInfo(v);
+  assert(!PopPickupSample(p));
+  v.telemetry = true;
+  v.local_selection = false;
+  PublishRuntimeInfo(v);
+  assert(!PopPickupSample(p));
+}
+
 int main() {
+  CheckPickup();
   std::atomic<bool> finished(false);
   std::atomic<unsigned int> reads(0);
   const auto reader = [&] {
