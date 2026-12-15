@@ -12,6 +12,7 @@ struct input {
   bool claw_close = false;
   bool claw_open = false;
   bool toggle = false;
+  bool aux_toggle = false;
   bool test_start = false;
   bool test_cancel = false;
   bool telemetry = false;
@@ -29,6 +30,7 @@ struct output {
   int claw_mV = 0;
   stopping arm_stop = stopping::configured, claw_stop = stopping::configured;
   bool toggle_piston = false;
+  bool aux_piston = false;
 };
 
 inline int AxisVoltage(int percent, int deadband, int max_mV) {
@@ -45,13 +47,13 @@ inline int AxisVoltage(int percent, int deadband, int max_mV) {
 
 class driver_control {
  public:
-  explicit driver_control(bool toggle_piston) : piston_state(toggle_piston) {}
+  explicit driver_control(bool initial) : piston_state(initial), aux_state(initial) {}
   void SetPistonState(bool value) {
     piston_state = value;
   }
 
   output Update(const input& input, bool enabled, int deadband, int max_mV, int arm_up_mV, int arm_down_mV,
-                int claw_mV) {
+                int claw_mV, bool aux_enabled = false) {
     output result;
     result.arm_enabled = enabled && input.arm_ready;
     if (enabled) {
@@ -76,7 +78,12 @@ class driver_control {
       if (previous_enabled && input.toggle && !previous_toggle)
         piston_state = !piston_state;
     }
+    // 进入手控或重连后，先检测到一次松开，才接受下一次按下。
+    if (enabled && aux_enabled && aux_ready && input.aux_toggle)
+      aux_state = !aux_state;
+    aux_ready = enabled && aux_enabled && !input.aux_toggle;
     result.toggle_piston = piston_state;
+    result.aux_piston = aux_state;
     previous_toggle = input.toggle;
     previous_enabled = enabled;
     return result;
@@ -84,6 +91,8 @@ class driver_control {
 
  private:
   bool piston_state;
+  bool aux_state;
+  bool aux_ready = false;
   bool previous_toggle = false;
   bool previous_enabled = false;
 };

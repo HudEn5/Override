@@ -135,7 +135,7 @@ void Run(double response, double right_response, int fault = 0) {
   if (route_mode >= 17) f.heading_deg = turn_deg;
   bool crossed_while_turning = false;
   double previous_center = 0;
-  p.Update(true, f, 0, route_mode == 14);
+  p.Update(true, f, 0);
   int previous = 0, turns = 0, exits = 0, injected = 0;
   bool joined_distance_checked = false;
   for (int tick = 1; tick < 5000 && p.Info().active; ++tick) {
@@ -236,7 +236,7 @@ void Run(double response, double right_response, int fault = 0) {
     // 模拟挂住后持续偏航，或同样幅度的单帧跳变。
     if (injected && (fault == 26 || (fault == 27 && tick == injected)))
       input.heading_deg = -103;
-    p.Update(!(fault == 2 && tick >= 70) && !(fault == 25 && injected), input, tick * 20, route_mode == 14);
+    p.Update(!(fault == 2 && tick >= 70) && !(fault == 25 && injected), input, tick * 20);
     const auto& info = p.Info().rolling;
     assert(p.Info().corner.state != drive::corner_state::running ||
            p.Info().motion == autonomous_motion::corner);

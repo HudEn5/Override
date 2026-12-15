@@ -18,6 +18,7 @@ vex::motor* ArmL = nullptr;
 vex::motor* ArmR = nullptr;
 vex::motor* Claw = nullptr;
 vex::digital_out* TogglePiston = nullptr;
+vex::digital_out* AuxPiston = nullptr;
 
 namespace {
 // 统一遍历具名设备；通过指针地址表写回各设备变量。
@@ -161,7 +162,8 @@ bool Initialize() {
   if (!RegisterPort(config::INERTIAL_PORT, false, used))
     return false;
 
-  if (config::TogglePiston < 'A' || config::TogglePiston > 'H') {
+  if (config::TogglePiston < 'A' || config::TogglePiston > 'H' ||
+      config::AuxPiston < 'A' || config::AuxPiston > 'H' || config::AuxPiston == config::TogglePiston) {
     Brain.Screen.print("Invalid three-wire port");
     return false;
   }
@@ -182,6 +184,8 @@ bool Initialize() {
   Claw = CreateMotor(config::Claw, config::CLAW_BRAKE_MODE);
   TogglePiston = new vex::digital_out(ThreeWirePort(config::TogglePiston));
   TogglePiston->set(config::PISTON_INITIAL_STATE);
+  AuxPiston = new vex::digital_out(ThreeWirePort(config::AuxPiston));
+  AuxPiston->set(config::PISTON_INITIAL_STATE);
   if (config::INERTIAL_PORT != 0) {
     Inertial = new vex::inertial(config::INERTIAL_PORT - 1, vex::turnType::left);
     if (Inertial->installed()) {
@@ -220,6 +224,7 @@ manual::input ReadInput() {
   input.claw_open = Pressed(config::ClawOpen);
   input.toggle = Pressed(config::Toggle);
   input.test_start = Pressed(config::TestStart);
+  input.aux_toggle = config::AuxToggle == config::TestStart ? input.test_start : Pressed(config::AuxToggle);
   input.test_cancel = Pressed(config::TestCancel);
   input.telemetry = Pressed(config::Telemetry);
   input.test_next = Pressed(config::TestNext);
@@ -275,6 +280,8 @@ void Apply(const manual::output& output, bool write_drive, bool brake_drive, boo
   }
   if (TogglePiston)
     TogglePiston->set(output.toggle_piston);
+  if (AuxPiston)
+    AuxPiston->set(output.aux_piston);
 }
 void GetDriveMotorCount(int& left_count, int& right_count) {
   left_count = 0;

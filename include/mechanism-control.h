@@ -42,7 +42,7 @@ class controller {
   virtual void Cancel() = 0;
 };
 struct action_info {
-  bool claimed = false, timed_out = false;
+  bool claimed = false, timed_out = false, failed = false;
   int preset = 0;
   request action;
   double started_ms = 0, timeout_ms = 0;
@@ -135,26 +135,32 @@ class scheduler {
       return Fail("MECH CLOCK");
     previous_time = now;
     for (unsigned i = 0; i < 3; ++i) {
-      auto& action = data.channels[i];
-      if (!action.claimed || action.timed_out)
+      const auto& action = data.channels[i];
+      if (!action.claimed || action.timed_out || action.failed)
         continue;
-      const bool was_done = action.feedback.state == drive::motion_state::done;
-      const double elapsed = now - action.started_ms;
-      // 预紧的时限本身就是正常结束条件，控制器在到期的第一拍撤压。
-      const bool late = !was_done && elapsed > action.timeout_ms && action.action.kind != operation::toggle_preload;
-      if (late && i != arm_index)
-        return Fail("MECH TIMEOUT");
-      adapters[i]->Update(now);
-      if (!Read(i, !was_done))
+      if (UpdateChannel(i, now))
+        continue;
+      if (!isolate_failures)
         return false;
-      if (was_done && action.feedback.state != drive::motion_state::done)
-        return Fail("MECH STATE");
-      if (!action.timed_out &&
-          (late || (action.feedback.state == drive::motion_state::running && elapsed >= action.timeout_ms)) &&
-          !HandleTimeout(i))
-        return false;
+      StopFailed(static_cast<channel>(i), data.fault);
     }
     return true;
+  }
+  // 只撤掉故障通道的输出；同一通道下一条指令可重新申请，等待动作也能正常退出。
+  void StopFailed(channel value, const char* reason) {
+    data.fault = nullptr;
+    if (!Valid(value))
+      return;
+    const unsigned i = static_cast<unsigned>(value);
+    auto& action = data.channels[i];
+    if (!action.claimed)
+      return;
+    adapters[i]->Cancel();
+    action.failed = true;
+    action.feedback.state = drive::motion_state::error;
+    action.feedback.reason = reason;
+    action.feedback.command.motor_mV = 0;
+    action.feedback.command.stop = manual::stopping::hold;
   }
   bool Busy() const {
     for (const auto& action : data.channels)
@@ -167,7 +173,10 @@ class scheduler {
            data.channels[static_cast<int>(value)].feedback.state == drive::motion_state::done;
   }
   bool WaitFinished(channel value) const {
-    return Claimed(value) && (Done(value) || data.channels[static_cast<int>(value)].timed_out);
+    if (!Claimed(value))
+      return false;
+    const auto& action = data.channels[static_cast<int>(value)];
+    return Done(value) || action.timed_out || action.failed;
   }
   bool TimeoutArmWait() {
     return data.channels[arm_index].feedback.state == drive::motion_state::running && HandleTimeout(arm_index);
@@ -196,8 +205,9 @@ class scheduler {
       }
     }
   }
-  void Reset(double now) {
+  void Reset(double now, bool isolate = false) {
     Cancel();
+    isolate_failures = isolate;
     data = info();
     previous_time = 0;
     if (!std::isfinite(now) || now < 0)
@@ -220,6 +230,24 @@ class scheduler {
   }
 
  private:
+  bool UpdateChannel(unsigned i, double now) {
+    auto& action = data.channels[i];
+    const bool was_done = action.feedback.state == drive::motion_state::done;
+    const double elapsed = now - action.started_ms;
+    // 预紧的时限本身就是正常结束条件，控制器在到期的第一拍撤压。
+    const bool late = !was_done && elapsed > action.timeout_ms && action.action.kind != operation::toggle_preload;
+    if (late && i != arm_index)
+      return Fail("MECH TIMEOUT");
+    adapters[i]->Update(now);
+    if (!Read(i, !was_done))
+      return false;
+    if (was_done && action.feedback.state != drive::motion_state::done)
+      return Fail("MECH STATE");
+    if (!action.timed_out &&
+        (late || (action.feedback.state == drive::motion_state::running && elapsed >= action.timeout_ms)))
+      return HandleTimeout(i);
+    return true;
+  }
   static constexpr unsigned arm_index = static_cast<unsigned>(channel::arm);
   static bool ValidRequest(channel value, const request& action) {
     switch (action.kind) {
@@ -275,9 +303,11 @@ class scheduler {
   }
   bool Fail(const char* reason) {
     data.fault = reason ? reason : "MECH ERROR";
-    Cancel();
+    if (!isolate_failures)
+      Cancel();
     return false;
   }
+  bool isolate_failures = false;
   controller* adapters[3] = {};
   info data;
   double previous_time = 0;

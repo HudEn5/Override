@@ -52,6 +52,9 @@ class rolling_controller {
   const rolling_info& Info() const {
     return info;
   }
+  unsigned TimedLeg() const {
+    return timed_leg;
+  }
   void Observe(const straight_feedback& f, bool permission, double time) {
     // 只有一帧差分转速跳变时沿用上次测速，保持原序号，速度环不会重复积分。
     const auto previous = frame.velocity;

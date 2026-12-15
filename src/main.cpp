@@ -37,11 +37,13 @@ int main() {
     Brain.Screen.print("Bartmoss v%s", config::PROGRAM_VERSION);
   }
   static manual::driver_control DriverControl(config::PISTON_INITIAL_STATE);
-  static autonomous_program Autonomous;
+  static autonomous_program Autonomous(route::fault_policy::continue_route);
   static drive::odometry Odometry;
   Odometry.Configure(config::DRIVE_WHEEL_DIAMETER_MM, config::DRIVE_MOTOR_REVS_PER_WHEEL_REV,
                      config::DRIVE_TRACK_WIDTH_MM);
-  Odometry.SetPose(0, 0, 0);  // 已知起点；不清零电机/IMU。首次完整反馈建立传感器基准。
+  Odometry.SetPose(config::START_X_MM, config::START_Y_MM, config::START_HEADING_DEG);
+  double start_offset_deg = config::START_HEADING_DEG;
+  bool start_aligned = false;
 #if !BARTMOSS_CALIBRATION
   static runtime::startup_mode Selection;
   static runtime::teach_recorder Teach;
@@ -102,7 +104,6 @@ int main() {
     drive::straight_feedback frame;
     frame.motors_online = left_count == 4 && right_count == 4;
     frame.inertial_ready = inertial == hardware::InertialState::ready;
-    frame.heading_deg = heading;
     frame.position.valid = hardware::ReadDrivePosition(frame.position.left_deg, frame.position.right_deg);
     frame.quality.dt_ms = speed.dt_ms;
     frame.quality.left = speed.left.encoder;
@@ -128,6 +129,12 @@ int main() {
     // 所有模式持续推算；MoveToPoint与本地自动就绪读取此位姿，不积分已滤波转速。
     Odometry.Update(frame.position.left_deg, frame.position.right_deg, heading, now,
                     configured && frame.motors_online && frame.position.valid && frame.inertial_ready);
+    // 用里程计建立基准的同一帧对齐绝对航向。以后只对原始 IMU 加一次起摆偏置。
+    if (!start_aligned && Odometry.Info().valid) {
+      start_offset_deg = Odometry.Info().heading_deg - heading;
+      start_aligned = true;
+    }
+    frame.heading_deg = heading + start_offset_deg;
 #if !BARTMOSS_CALIBRATION
     const bool initialization_ready = inertial != hardware::InertialState::calibrating;
     const bool sticks = std::abs(input.y_axis) > config::JOYSTICK_DEADBAND ||
@@ -153,7 +160,8 @@ int main() {
     manual::output output =
         DriverControl.Update(input, access.manual && !arm_tuning, config::JOYSTICK_DEADBAND,
                              config::MANUAL_DRIVE_MAX_VOLTAGE, config::ARM_UP_VOLTAGE,
-                             config::ARM_DOWN_VOLTAGE, config::CLAW_VOLTAGE * config::CLAW_CLOSE_DIRECTION);
+                             config::ARM_DOWN_VOLTAGE, config::CLAW_VOLTAGE * config::CLAW_CLOSE_DIRECTION,
+                             access.aux_piston);
     drive::BeginCommandUpdate();
     bool test_owns_drive = false;
     int mode = 0;
@@ -213,12 +221,7 @@ int main() {
     const auto mechanism_frame = hardware::ReadMechanismFeedback();
     ArmController.Observe(mechanism_frame, execute_route, now);
     ClawController.Observe(mechanism_frame.claw_online, execute_route, now);
-    Autonomous.ObservePose(Odometry.Info());
-#if BARTMOSS_CALIBRATION
-    Autonomous.Update(execute_route, frame, now);
-#else
-    Autonomous.Update(execute_route, frame, now, !connected && Selection.RollingTest());
-#endif
+    Autonomous.UpdateWithOdometry(execute_route, frame, now, Odometry);
     // 后台机构与底盘共用主循环写入点；取消时仅移交停止方式，不覆盖新的手控指令。
     if (execute_route || route_had_control)
       Autonomous.ApplyMechanisms(output, !execute_route);

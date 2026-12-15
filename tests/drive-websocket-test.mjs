@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { DriveLines, HEADER, MOTOR_HEADER, HEADING_HEADER, VELOCITY_HEADER, PROFILE_HEADER, QUALITY_HEADER, TURN_HEADER, TURN_PROFILE_HEADER, CORNER_HEADER, ROLLING_HEADER, TUNING_HEADER, ROUTE_HEADER, PUSH_HEADER } from '../scripts/monitor-drive-websocket.mjs';
 import { TeachPoints } from '../scripts/capture-teach.mjs';
-import { PICKUP_HEADER } from '../scripts/monitor-drive-websocket.mjs';
+import { PICKUP_HEADER, WALL_HEADER } from '../scripts/monitor-drive-websocket.mjs';
 
 const pickups = [];
 const pickupParser = new DriveLines(() => assert.fail('取件记录不能写入底盘速度表'));
@@ -19,6 +19,33 @@ for (const [index, value] of [[4,'3'], [7,'NaN'], [8,'2'], [12,'-1'], [14,'8462'
 }
 assert.equal(pickupParser.pickups, 1);
 assert.equal(pickupParser.malformed, 7);
+
+const walls = [];
+pickupParser.onWall = row => walls.push(row);
+const wall = '1,11,8361,OK,-65.5,86.9,-43.46,-59.7,81.7,-42.00';
+pickupParser.push('#web#DW');
+pickupParser.push(`C,${wall}\r\nDWC,${wall.replace('OK', 'BAD')}\nDWC,${wall.replace('86.9', 'NaN')}\n`);
+pickupParser.push(`DWC,${wall.replace('OK', 'LOG_ONLY')}\nDWC,${wall.replace('OK', 'NO_CONTACT')}\n`);
+const original = wall.split(',').slice(4, 7);
+const proposal = wall.split(',').slice(7);
+assert.equal(WALL_HEADER.split(',').length, 13);
+assert.deepEqual(walls[0], [...wall.split(','), ...proposal]);
+assert.deepEqual(walls[1], ['1', '11', '8361', 'LOG_ONLY', ...original, ...original, ...proposal]);
+assert.deepEqual(walls[2], ['1', '11', '8361', 'NO_CONTACT', ...original, ...original, '', '', '']);
+assert.equal(pickupParser.malformed, 9);
+const warnings = [];
+const pushHeadings = [];
+const pushHeadingParser = new DriveLines(() => assert.fail('推靠航向不能写入底盘速度表'));
+pushHeadingParser.onPushHeading = row => pushHeadings.push(row);
+pushHeadingParser.push('#web#DPA,1,50,-110.');
+pushHeadingParser.push('50,-116.11\r\nDPA,1,33,NaN,0\nDPA,1,33,0,\n');
+assert.deepEqual(pushHeadings, [['1', '50', '-110.50', '-116.11']]);
+assert.equal(pushHeadingParser.malformed, 2);
+pickupParser.onWarning = row => warnings.push(row);
+pickupParser.push('#web#DWR,1,1,39,27172,ARM ');
+pickupParser.push('SENSOR\r\nDWR,1,2,56,34000,HEADING ERR\nDWR,1,0,0,0,???\n');
+assert.deepEqual(warnings, [['1','1','39','27172','ARM SENSOR'], ['1','2','56','34000','HEADING ERR']]);
+assert.equal(pickupParser.malformed, 10);
 
 const teach = new TeachPoints();
 assert.equal(teach.push('#web#DWP,1,1,3,-2.0,4.0,'), null);

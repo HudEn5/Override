@@ -22,6 +22,7 @@ enum class program_mode { test, competition, calibration };
 enum class competition_stage { none, autonomous, driver };
 struct permissions {
   bool manual = false;
+  bool aux_piston = false;  // 测试、示教也能开车，但 A 键另有用途。
   bool tests = false;
   bool calibration = false;
   bool autonomous = false;
@@ -37,6 +38,7 @@ inline permissions Permissions(program_mode mode, bool configured, bool field_co
       configured && controller &&
       (!field_connected || (enabled && driver && !autonomous && requested == competition_stage::driver));
   result.tests = configured && controller && !field_connected && mode == program_mode::test;
+  result.aux_piston = result.manual && mode == program_mode::competition;
   result.calibration = configured && controller && !field_connected && mode == program_mode::calibration;
   result.telemetry = controller && !field_connected && mode != program_mode::competition;
   result.autonomous = configured && field_connected && enabled && autonomous && !driver &&
@@ -117,9 +119,6 @@ class startup_mode {
   local_mode Mode() const {
     return mode;
   }
-  bool RollingTest() const {
-    return mode == local_mode::automatic && rolling_test;
-  }
   bool Armed() const {
     return armed;
   }
@@ -153,12 +152,12 @@ class startup_mode {
           release_required = true;
         return;
       }
-      if ((input.test_start || input.test_previous) && !auto_ready) {
+      // 菜单中下键不启动动作，组合按键仍须全部松开。
+      if (input.test_previous || (input.test_start && !auto_ready)) {
         release_required = true;
         return;
       }
-      rolling_test = input.test_previous;
-      mode = (input.test_start || rolling_test) ? local_mode::automatic
+      mode = input.test_start  ? local_mode::automatic
              : input.test_cancel ? local_mode::manual
              : input.test_next   ? local_mode::teach
                                  : local_mode::test;
@@ -228,7 +227,6 @@ class startup_mode {
     return_remaining = 0;
   }
   local_mode mode = local_mode::select;
-  bool rolling_test = false;
   bool armed = false, automatic_issued = false, release_required = true;
   double hold_since = -1, previous_time = 0, finished_since = -1, return_remaining = 0;
 };
@@ -251,6 +249,7 @@ inline permissions SessionPermissions(const startup_mode& selection, bool config
   if (selection.Mode() == local_mode::teach)
     result.telemetry = false;  // 示教只按右键导出点表。
   result.tests = selection.Mode() == local_mode::test;
+  result.aux_piston = selection.Mode() == local_mode::manual;
   result.autonomous = selection.Automatic();
   return result;
 }

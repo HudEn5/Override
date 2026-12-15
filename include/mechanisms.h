@@ -234,6 +234,8 @@ class lift_controller {
     }
     if (busy())
       update();
+    else if (preload_recovery && at_target() && std::min(value.left_deg, value.right_deg) < preload_limit())
+      fail("POSITION LIMIT");
     else if (hold_zero && at_target())
       maintain_zero();
   }
@@ -266,9 +268,13 @@ class lift_controller {
     if (!allowed)
       return fail("DISABLED");
     value.sensor_fault = nullptr;
-    if (const char* fault = feedback_fault()) {
+    const char* fault = feedback_fault();
+    if (fault) {
       record_sensor_fault(fault);
-      return fail("ARM SENSOR");
+      // 已归零且位置可读时，允许启动瞬间的测速异常沿用运行中的恢复窗口。
+      if (!value.homed || !clock_valid || !data.arm_online || !std::isfinite(data.left_deg) ||
+          !std::isfinite(data.right_deg) || config.sensor_grace_ms <= 0)
+        return fail("ARM SENSOR");
     }
     if (!value.homed)
       return fail("NO ZERO");
@@ -283,12 +289,8 @@ class lift_controller {
     preload_paused = false;
     hold_zero = keep_low;
     correction_since = -1;
-    raising = target_deg > 0 && target_deg > std::min(value.left_deg, value.right_deg);
-    settle_duration = !raising && target_deg > 0 && target_deg < value.position_deg() ? config.down_to_height_settle_ms
-                                                                        : config.settle_ms;
-    contact_enabled = finish_on_contact && !raising && target_deg > 0 && target_deg < value.position_deg();
-    if (contact_enabled)
-      settle_duration = std::min(60., settle_duration);
+    first_feedback = true;
+    contact_enabled = finish_on_contact;
     contact_since = -1;
     value.target_deg = target_deg;
     value.result = state::running;
@@ -299,8 +301,10 @@ class lift_controller {
     settle_started = -1;
     hold_started = -1;
     last_progress_ms = -1;
-    value.measured_deg_s = 0.5 * data.left_deg_s + 0.5 * data.right_deg_s;
-    update();
+    if (fault)
+      pause_for_sensor();
+    else
+      update();
     return value.result != state::error;
   }
   // 毫米入口：仅在实测三点区间内插值，禁止用猜测比例或外推驱动机构。
@@ -601,15 +605,30 @@ class lift_controller {
       value.status = "CONTACT";
     }
   }
+  // 翻筒预紧及随后向上退出时的异常行程边界，独立于撤压点和普通升降下限。
+  double preload_limit() const {
+    return config.minimum_deg - 6.0;
+  }
   void update() {
     const double dt = now - previous_update;
     previous_update = now;
     value.elapsed_ms = now - started;
     const double low = std::min(value.left_deg, value.right_deg);
+    if (first_feedback) {
+      // 首个有效样本决定升降方向和放料判据，等待坏帧恢复不重置动作超时。
+      first_feedback = false;
+      raising = value.target_deg > 0 && value.target_deg > low;
+      const bool lowering = !raising && value.target_deg > 0 && value.target_deg < value.position_deg();
+      settle_duration = lowering ? config.down_to_height_settle_ms : config.settle_ms;
+      contact_enabled = contact_enabled && lowering;
+      if (contact_enabled)
+        settle_duration = std::min(60., settle_duration);
+      value.measured_deg_s = 0.5 * data.left_deg_s + 0.5 * data.right_deg_s;
+    }
     const double lower_limit = config.minimum_deg - config.limit_margin_deg;
     if (!raising || low >= lower_limit)
       preload_recovery = false;
-    const double minimum = lower_limit - ((preload_mV || preload_recovery) ? config.limit_margin_deg : 0.);
+    const double minimum = (preload_mV || preload_recovery) ? preload_limit() : lower_limit;
     if (low < minimum || std::max(value.left_deg, value.right_deg) > config.maximum_deg + config.limit_margin_deg) {
       fail("POSITION LIMIT");
       return;
@@ -623,16 +642,17 @@ class lift_controller {
         value.status = "LOW TIMER";
         return;
       }
-      // 分侧预估 30 ms 内的下行量，取余量较小的一侧。回弹时不提前放宽电压。
-      constexpr double lead_s = 0.030;
+      // 按两侧各自的下行速度预估 40 ms，较低一侧决定两台电机的预紧电压。
+      constexpr double lead_s = 0.040;
       const double projected = std::min(value.left_deg + std::min(0., data.left_deg_s) * lead_s,
                                         value.right_deg + std::min(0., data.right_deg_s) * lead_s);
-      const double pause_deg = minimum + 0.4;
-      constexpr double taper_deg = 0.6;
-      // 预计到 -3.0° 前给满预紧电压，接近 -3.6° 时线性减力。实际触底才锁定暂停。
+      const double pause_deg = config.minimum_deg - 3.6;
+      const double resume_deg = config.minimum_deg - 3.0;
+      constexpr double taper_deg = 1.0;
+      // 预计低于 -2.6° 开始减压。实际触底后只暂停预紧，回弹到 -3.0° 再恢复。
       if (low <= pause_deg)
         preload_paused = true;
-      else if (low >= pause_deg + taper_deg)
+      else if (low >= resume_deg)
         preload_paused = false;
       const double scale = std::max(0., std::min(1., (projected - pause_deg) / taper_deg));
       const int down_mV = preload_paused ? 0 : static_cast<int>(std::round(preload_mV * scale));
@@ -666,7 +686,7 @@ class lift_controller {
   feedback data;
   bool have_frame = false, allowed = false, clock_valid = false, raising = false;
   double now = 0, zero_left = 0, zero_right = 0, started = 0, timeout = 0, settle_started = -1;
-  bool contact_enabled = false;
+  bool contact_enabled = false, first_feedback = false;
   bool hold_zero = false;
   int preload_mV = 0;
   bool preload_paused = false;

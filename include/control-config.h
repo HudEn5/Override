@@ -61,6 +61,7 @@ const Motor ArmR = {2, vex::ratio36_1, true};
 const Motor Claw = {1, vex::ratio18_1, true};  // 小电机
 const Motor STRUCTURE_MOTORS[3] = {ArmL, ArmR, Claw};
 const char TogglePiston = 'H';
+const char AuxPiston = 'G';
 const bool PISTON_INITIAL_STATE = false;
 // 上升电压同时用于手控和自动抬升；手控下降电压与自动下降独立。
 // 两个值均填写正数，单位 mV；动作方向由 ARM_UP_DIRECTION 统一处理。
@@ -75,6 +76,10 @@ const vex::brakeType CLAW_BRAKE_MODE = vex::hold;
 
 // 惯导启动后静止校准，逆时针角度为正。
 const int INERTIAL_PORT = 4;
+// 以原路线起点为基准，填新起点的车心坐标和朝向。X 向前、Y 向左，逆时针为正。
+constexpr double START_X_MM = 0.0;
+constexpr double START_Y_MM = 0.0;
+constexpr double START_HEADING_DEG = 0.0;
 // 驱动轮 2.75 英寸，单位换算为 mm。
 constexpr double DRIVE_WHEEL_DIAMETER_MM = 69.85;
 // 电机减速箱输出轴转数 / 轮子转数。直接连接为 1，外部再减速 3:1 为 3。
@@ -197,6 +202,7 @@ const Button ArmDown = Button::R2;
 const Button ClawClose = Button::L1;
 const Button ClawOpen = Button::L2;
 const Button Toggle = Button::X;
+const Button AuxToggle = Button::A;  // 仅手动驾驶时切换第二路气动。
 const Button TestStart = Button::A;
 const Button TestCancel = Button::B;
 const Button Telemetry = Button::Y;  // 按一次开始回传，再按一次停止。

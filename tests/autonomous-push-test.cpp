@@ -84,6 +84,7 @@ void CheckMovingPush(bool disable, bool opposite_push) {
     f.velocity.right_rpm = time == 440 ? 101 : f.stopped ? 0 : 85;
     f.velocity.sequence++;
     f.velocity.time_ms = time;
+    if (time >= 500) f.heading_deg = -6;
     p.Update(!disable || time < 500, f, time);
     if (!opposite_push && time < 480) assert(p.Info().step == 0);
     if (time == 460) assert(p.Info().left_mV != 0 || p.Info().right_mV != 0);
@@ -94,6 +95,10 @@ void CheckMovingPush(bool disable, bool opposite_push) {
   }
   assert(p.Info().finished && p.Info().left_mV == 0 && p.Info().right_mV == 0);
   assert(powered_ticks == (opposite_push ? 0 : disable ? 1 : 19));
+  const auto& heading = p.Info().push_heading;
+  assert(heading.finished == (!opposite_push && !disable));
+  if (heading.finished)
+    assert(heading.step == 1 && heading.before_deg == 0 && heading.after_deg == -6);
   const auto& h = p.Info().handoff;
   if (!opposite_push) {
     assert(h.push_step == 1 && h.time_ms == 480 && !h.stopped && h.left_rpm == 80 && h.right_rpm == 85);

@@ -22,6 +22,7 @@ extern vex::motor* ArmL;
 extern vex::motor* ArmR;
 extern vex::motor* Claw;
 extern vex::digital_out* TogglePiston;
+extern vex::digital_out* AuxPiston;
 
 namespace hardware {
 bool Initialize();

@@ -171,7 +171,7 @@ int main() {
   c.motor_revs_per_wheel_rev = 1.2;
   c.track_width_mm = 325;
   c.left_forward = c.left_reverse = c.right_forward = c.right_reverse = s.left_forward;
-  autonomous_program p;
+  autonomous_program p(route::fault_policy::continue_route);
   p.Configure(config::AutoStraightControl(s), config::AutoTurnControl(t), config::RouteCornerControl(c));
   p.ConfigurePoint(config::PointControl());
   mechanisms::lift_adapter arm;
@@ -200,5 +200,42 @@ int main() {
   p.Update(false, f, 40);
   assert(!p.Info().active && p.Info().left_mV == 0 && p.Info().right_mV == 0);
   std::puts("Current route: linked user action table, valid pose startup and disable stop passed.");
+  // 整条实车路线使用固定的轮子和惯导读数。验证调度能走到底，不代表车已到达终点。
+  const bool blue = p.Info().mechanisms.channels[1].action.kind == mechanism::operation::claw_close;
+  bool saw_arm_sensor = false, saw_late_claw = false, saw_exit = false;
+  unsigned warnings = 0;
+  int now = 50;
+  for (; now < 180000; now += 10) {
+    f.velocity.time_ms = position.time_ms = now;
+    ++f.velocity.sequence;
+    p.ObservePose(position);
+    arm_frame.right_deg_s = p.Info().step == 38 || p.Info().step == 41 ? -6444.6 : 0;
+    arm.Observe(arm_frame, true, now);
+    claw.Observe(true, true, now);
+    p.Update(true, f, now);
+    const auto& state = p.Info();
+    manual::output out;
+    p.ApplyMechanisms(out);
+    if (state.step >= 45 && out.claw_mV)
+      saw_late_claw = true;
+    if (state.step == 56 && state.motion == autonomous_motion::rolling)
+      saw_exit = true;
+    while (warnings < state.warning_count) {
+      const auto& w = state.warnings[warnings++ % autonomous_info::warning_capacity];
+      if (w.step == 39 && !std::strcmp(w.reason, "ARM SENSOR"))
+        saw_arm_sensor = true;
+    }
+    if (state.finished) {
+      assert(!state.left_mV && !state.right_mV && !out.arm_mV && !out.claw_mV);
+      break;
+    }
+  }
+  assert(p.Info().finished && p.Info().result == route_result::done);
+  if (blue && p.Info().step == 60) {
+    assert(saw_arm_sensor && saw_late_claw && saw_exit);
+    assert(warnings && !std::strcmp(p.Info().status, "DONE WARN"));
+  }
+  std::printf("Fixed chassis: final step %u, %u warnings, %d ms, arm fault %d, late claw %d, exit %d.\n",
+              p.Info().step, warnings, now - 50, saw_arm_sensor, saw_late_claw, saw_exit);
 }
 #endif

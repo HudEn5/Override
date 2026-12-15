@@ -59,6 +59,8 @@ void DriveTelemetry() {
   unsigned reported_route = 0, diagnostic_run = 0, reported_arm_timeouts = 0;
   unsigned reported_arm_pulse = 0, handoff_run = 0, handoff_step = 0;
   unsigned placement_step = 0, approach_step = ~0u;
+  unsigned wall_step = ~0u, push_heading_step = ~0u;
+  unsigned reported_warnings = 0;
   double rolling_end_ms = -1;
   vex::timer teach_poll;
   while (true) {
@@ -115,6 +117,32 @@ void DriveTelemetry() {
           placement_step = 0;
           rolling_end_ms = -1;
           approach_step = ~0u;
+          wall_step = ~0u;
+          push_heading_step = ~0u;
+          reported_warnings = 0;
+        }
+        if (info.local_selection && a.warning_count > reported_warnings) {
+          // 序号跳变表示快照之间告警超过缓存容量；完整数量保留在主控。
+          if (a.warning_count - reported_warnings > autonomous_info::warning_capacity)
+            reported_warnings = a.warning_count - autonomous_info::warning_capacity;
+          while (reported_warnings < a.warning_count) {
+            const auto& w = a.warnings[reported_warnings % autonomous_info::warning_capacity];
+            ++reported_warnings;
+            printf("DWR,%u,%u,%u,%.0f,%s\n", a.run, reported_warnings, w.step, w.time_ms, w.reason);
+          }
+        }
+        const auto& push_heading = a.push_heading;
+        if (info.local_selection && push_heading.finished && push_heading.step != push_heading_step) {
+          printf("DPA,%u,%u,%.2f,%.2f\n", a.run, push_heading.step,
+                 push_heading.before_deg, push_heading.after_deg);
+          push_heading_step = push_heading.step;
+        }
+        const auto& wall = a.wall;
+        if (info.local_selection && wall.result && wall.step != wall_step) {
+          printf("DWC,%u,%u,%.0f,%s,%.1f,%.1f,%.2f,%.1f,%.1f,%.2f\n", a.run, wall.step,
+                 wall.before.time_ms, wall.result, wall.before.x_mm, wall.before.y_mm,
+                 wall.before.heading_deg, wall.candidate.x_mm, wall.candidate.y_mm, wall.candidate.heading_deg);
+          wall_step = wall.step;
         }
         if (a.mechanisms.arm_timeouts > reported_arm_timeouts) {
           reported_arm_timeouts = a.mechanisms.arm_timeouts;

@@ -95,7 +95,7 @@ void ControllerInfoDisplay() {
           snprintf(lines[0], sizeof(lines[0]), "A:AUTO B:MANUAL");
           snprintf(lines[1], sizeof(lines[1]), "X:TEST UP:TEACH");
           snprintf(lines[2], sizeof(lines[2]), "%s",
-                   info.auto_ready ? "DOWN:ROLL ROUTE" : info.auto_status);
+                   info.auto_ready ? (info.telemetry ? "ROLL OK LOG:ON" : "ROLL OK LOG:OFF") : info.auto_status);
         } else if (!info.controls_armed) {
           snprintf(lines[0], sizeof(lines[0]), "%s SELECTED",
                    info.local_mode == runtime::local_mode::automatic ? "AUTO"
@@ -137,6 +137,10 @@ void ControllerInfoDisplay() {
                  info.telemetry ? "ON" : "OFF");
         if (info.returning_to_manual)
           snprintf(lines[2], sizeof(lines[2]), "MANUAL IN %.1fs", info.return_remaining_ms / 1000);
+        if (automatic.warning_count) {
+          const auto& w = automatic.LastWarning();
+          snprintf(lines[2], sizeof(lines[2]), "W%u S%u %.11s", automatic.warning_count, w.step, w.reason);
+        }
       } else if (!info.local_selection && route_timed) {
         snprintf(lines[1], sizeof(lines[1]), "%.11s %.2fs", automatic.status, route_seconds);
       }
@@ -177,7 +181,7 @@ void ControllerInfoDisplay() {
                          info.claw.elapsed_ms, info.claw.duration_ms, info.claw.status);
     Brain.Screen.printAt(10, 235, true, "%s %s                                  ", Environment(),
                          info.local_selection && info.local_mode == runtime::local_mode::select
-                             ? "A:AUTO B:MANUAL X:TEST UP:TEACH DOWN:ROLL"
+                             ? "A:AUTO B:MANUAL X:TEST UP:TEACH"
                          : info.local_selection && info.local_mode == runtime::local_mode::teach ? "TEACH"
                          : info.autonomous_period ? info.automatic.status
                          : info.test.visible      ? info.test.status

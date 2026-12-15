@@ -37,6 +37,11 @@ class push_controller {
   const push_info& Info() const {
     return info;
   }
+  // 只用仍在倒推时的测速判定接触，撤压后的自然停车不算。
+  bool RearContactLikely() const {
+    return reversed && slow_since >= 0 && slow_until - slow_since >= 40 &&
+           started_at + info.duration_ms - slow_until <= 60;
+  }
   void Observe(const straight_feedback& value, bool permitted, double now_ms) {
     frame = value;
     allowed = permitted;
@@ -80,6 +85,8 @@ class push_controller {
     info.duration_ms = duration_ms;
     info.time_ms = now;
     started_at = previous_time = now;
+    reversed = false;
+    slow_since = slow_until = -1;
     settled_at = -1;
     credit_powered_stop = count_stop_during_push;
     voltage = static_cast<int>(std::lround(volts * 1000));
@@ -103,6 +110,17 @@ class push_controller {
     info.left_rpm = frame.velocity.left_rpm;
     info.right_rpm = frame.velocity.right_rpm;
     const bool powered = info.elapsed_ms < info.duration_ms;
+    if (powered && voltage < 0 && received_at > started_at) {
+      if (info.left_rpm < -40 && info.right_rpm < -40)
+        reversed = true;
+      if (reversed && std::max(std::fabs(info.left_rpm), std::fabs(info.right_rpm)) <= 25) {
+        if (slow_since < 0 || received_at - slow_until > 60)
+          slow_since = received_at;
+        slow_until = received_at;
+      } else {
+        slow_since = -1;
+      }
+    }
     const bool stopped = frame.stopped && std::fabs(info.left_rpm) <= config.wheel_tolerance_rpm &&
                          std::fabs(info.right_rpm) <= config.wheel_tolerance_rpm;
     // 试车档允许顶靠期间累计停稳；重复的测速快照不增加已确认的静止时长。
@@ -181,6 +199,8 @@ class push_controller {
   unsigned int sequence = 0;
   int voltage = 0;
   double now = 0, started_at = 0, previous_time = 0, received_at = 0, settled_at = -1;
+  bool reversed = false;
+  double slow_since = -1, slow_until = -1;
 };
 }  // 底盘动作命名空间
 
@@ -202,10 +222,13 @@ enum class action {
   mechanism_wait,
   straight_trigger,
   rolling_to_pose,
-  rolling_to_heading
+  rolling_to_heading,
+  goal_heading
 };
 enum class turn_mode { stop, rolling };
 enum class pace { normal, sprint };
+enum class wall_mode { off, record_only, apply };
+enum class fault_policy { stop, continue_route };
 struct command {
   explicit command(action value, double timeout) : kind(value), timeout_ms(timeout) {}
   action kind;
@@ -215,6 +238,8 @@ struct command {
   double point_exit_tolerance_mm = 0;  // 直行完成后的点位验收半径，0 沿用默认值。
   double push_handoff_mm = 0;  // 本段直行接下一步同向推靠时可用的提前交接距离。
   double push_entry_limit_rpm = 0;  // 0 要求停稳；正值允许两侧以此上限同向进入推靠。
+  wall_mode rear_wall = wall_mode::off;
+  double wall_heading_deg = 0, wall_normal_mm = 0;
   bool reverse_point = false;  // 倒车到点时，先将车尾对准目标。
   double maximum_rpm = DEFAULT_DRIVE_RPM, turn_rpm = DEFAULT_TURN_RPM;
   double entry_speed_mm_s = 200;
@@ -229,6 +254,14 @@ struct command {
   mechanism::request mechanism_request;
   double trigger_mm = 0, mechanism_timeout_ms = 0;
 };
+// 仅给指定的倒推附加校正，沿用推靠的超时和 STEP。
+inline command AtRearWall(command push, double heading_deg, double normal_mm,
+                          wall_mode mode = wall_mode::apply) {
+  push.rear_wall = mode;
+  push.wall_heading_deg = heading_deg;
+  push.wall_normal_mm = normal_mm;
+  return push;
+}
 // 启动后立即推进路线；timeout属于后台机构动作，等候另用WaitMechanism。
 inline command StartMechanism(mechanism::channel channel, int preset, double timeout_ms) {
   command result(action::mechanism_start, timeout_ms);
@@ -301,6 +334,14 @@ inline command Turn(double angle_deg, double maximum_rpm, double timeout_ms) {
 inline command TurnToHeading(double heading_deg, double maximum_rpm, double timeout_ms) {
   command result = Turn(heading_deg, maximum_rpm, timeout_ms);
   result.kind = action::heading;
+  return result;
+}
+// 执行到这一拍再按车心求方位。估计不可用时沿用原路线的绝对航向。
+inline command TurnToGoal(double x_mm, double y_mm, double fallback_deg, double maximum_rpm, double timeout_ms) {
+  command result = TurnToHeading(fallback_deg, maximum_rpm, timeout_ms);
+  result.kind = action::goal_heading;
+  result.x_mm = x_mm;
+  result.y_mm = y_mm;
   return result;
 }
 inline command DriveCorner(double before_mm, double angle_deg, double after_mm, double maximum_rpm,
@@ -432,6 +473,12 @@ struct push_handoff_info {
   double time_ms = 0, remaining_mm = 0, left_rpm = 0, right_rpm = 0;
   bool stopped = false;
 };
+// 锁存推靠起止时的航向，避免 2 Hz 回传漏掉整段短推。
+struct push_heading_info {
+  unsigned step = 0;
+  double before_deg = 0, after_deg = 0;
+  bool finished = false;
+};
 // 锁存主循环中的短事件，低频串口读取时路线可能已执行到下一步。
 struct placement_info {
   unsigned wait_step = 0;
@@ -447,8 +494,27 @@ struct approach_info {
   void Observe(unsigned current_step, double distance_mm, const drive::straight_info& drive,
                const drive::velocity_feedback& speed, bool done);
 };
+struct wall_info {
+  const char* result = nullptr;
+  unsigned step = 0;
+  drive::pose before, candidate;  // 只有 OK 才将建议值写入里程计。
+};
+// 保留短时间内的多次故障，串口线程从原有快照中按序读取。
+struct route_warning {
+  unsigned step = 0;
+  double time_ms = 0;
+  const char* reason = nullptr;
+};
 struct autonomous_info {
+  static constexpr unsigned warning_capacity = 8;
+  route_warning warnings[warning_capacity];
+  unsigned warning_count = 0;
+  const route_warning& LastWarning() const {
+    return warnings[(warning_count - 1) % warning_capacity];
+  }
+  wall_info wall;
   push_handoff_info handoff;
+  push_heading_info push_heading;
   placement_info placement;
   approach_info approach;
   unsigned rolling_step = 0;
@@ -474,6 +540,9 @@ struct autonomous_info {
 // 比赛路线入口，只由主线程调用，不读取手柄，不创建电机写入线程。
 class autonomous_program {
  public:
+  // 独立诊断默认遇错停机；主程序的本地自动和场控自动共用继续策略。
+  explicit autonomous_program(route::fault_policy policy = route::fault_policy::stop)
+      : continue_route(policy == route::fault_policy::continue_route) {}
   void Configure(const drive::straight_config& value) {
     drive::turn_config turn;
     turn.pid = value.pid;
@@ -497,7 +566,15 @@ class autonomous_program {
     Cornering.Configure(corner);
     Rolling.Configure(value, turn, corner);
   }
-  void Update(bool permitted, const drive::straight_feedback& feedback, double now, bool rolling_test = false);
+  void Update(bool permitted, const drive::straight_feedback& feedback, double now);
+  // 主循环独占里程计。校正与下一段起步同拍完成，保留轮子和惯导的增量基准。
+  void UpdateWithOdometry(bool permitted, const drive::straight_feedback& feedback, double now,
+                          drive::odometry& odometry) {
+    ObservePose(odometry.Info());
+    Update(permitted, feedback, now);
+    if (wall_corrected)
+      odometry.SetPose(position.x_mm, position.y_mm, position.heading_deg);
+  }
   bool BindMechanism(mechanism::channel channel, mechanism::controller& adapter) {
     return !info.active && Mechanisms.Bind(channel, adapter);
   }
@@ -603,7 +680,6 @@ class autonomous_program {
   }
 
  private:
-  bool test_rolling_in_route = false;
   void RunRoutine();  // 只在 src/route.cpp 编排动作，同一份路线用于实车调试和比赛。
   void RunRoute(std::initializer_list<route::command> commands, route::pace pace = route::pace::normal);
   void ConfigureRouteTurn() {
@@ -611,7 +687,8 @@ class autonomous_program {
                                                        : turn_settings);
   }
   void FinishRoutine() {
-    FinishRoutine(Mechanisms.Info().arm_timeouts ? "DONE ARM TO" : "DONE", route_result::done);
+    FinishRoutine(info.warning_count ? "DONE WARN" : Mechanisms.Info().arm_timeouts ? "DONE ARM TO" : "DONE",
+                  route_result::done);
   }
   void FinishRoutine(const char* status, route_result result = route_result::error) {
     info.elapsed_ms = info.active && route_started_at >= 0 && std::isfinite(route_time) && route_time >= route_started_at
@@ -637,11 +714,21 @@ class autonomous_program {
   drive::motion_state ActiveState() const;
   const char* ActiveStatus() const;
   bool OwnershipValid() const;
+  void Warn(unsigned step, const char* reason);
+  void FailStep(const char* reason, route_result result = route_result::error);
+  bool StartScheduled(mechanism::channel channel, const mechanism::request& request, double timeout_ms);
+  void StopDrive();
+  bool continue_route;
+  bool clock_paused = false;
+  unsigned mechanism_step[3] = {};
   void CancelAll(bool completed = false);  // 正常结束保留机构完成停止方式，取消则采用取消方式。
   bool FireMechanismTrigger();
   bool StartPoint(const route::command& command);
   bool StartRollingToPose(const route::command& command);
   bool PointPoseReady() const;
+  void CorrectAtRearWall(const route::command& command);
+  bool wall_corrected = false;
+  double heading_offset_deg = 0;  // 从原始惯导航向换算到校正后的路线坐标。
   bool rolling_to_pose = false;
   double PointBearingError(const route::command& command) const;
   double PointTurnTolerance(double distance_mm) const;

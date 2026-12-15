@@ -44,6 +44,8 @@ void MissingTimeout() {
   PushForToggle(600, -3.5, 1.0, 200, 2300);
 #elif MISSING_ROUTE_TIMEOUT == 22
   HoldArmDown();
+#elif MISSING_ROUTE_TIMEOUT == 23
+  TurnToGoal(542, 146, 212, 250);
 #elif MISSING_ROUTE_TIMEOUT == 17
   DriveTurnDriveToPose(120, -35, 736, -350, -5, 150, 300, 350);
 #elif MISSING_ROUTE_TIMEOUT == 20
@@ -153,8 +155,45 @@ static void CheckMovingRetry(int budget, int stop_at, int offline_at, int finish
   test_retry = false;
 }
 
+static void CheckGoal(double x, double y, double heading, route::command cmd, double expected,
+                      bool valid = true, double age_ms = 0) {
+  requested = cmd;
+  drive::straight_config s;
+  s.motion.wheel_diameter_mm = 69.85;
+  s.motion.motor_revs_per_wheel_rev = 1.2;
+  s.left_forward.kS = 400;
+  s.left_forward.kV = 16;
+  s.left_forward.calibrated = true;
+  s.right_forward = s.left_reverse = s.right_reverse = s.left_forward;
+  autonomous_program p;
+  p.Configure(s);
+  drive::straight_feedback f;
+  f.position.valid = f.velocity.valid = f.motors_online = f.inertial_ready = f.stopped = true;
+  f.heading_deg = heading;
+  f.velocity.time_ms = 500;
+  f.velocity.sequence = 1;
+  drive::pose pos;
+  pos.x_mm = x;
+  pos.y_mm = y;
+  pos.heading_deg = heading;
+  pos.valid = valid;
+  pos.time_ms = 500 - age_ms;
+  p.ObservePose(pos);
+  p.Update(true, f, 500);
+  assert(p.Info().active && p.Info().motion == autonomous_motion::turn);
+  assert(std::fabs(p.Info().turn.target_deg - expected) < .001);
+}
+
 int main() {
   using namespace route;
+  const auto second = TurnToGoal(542, 146, 212, 250, 3000);
+  CheckGoal(951, 357, 75, second, 207.28887);
+  CheckGoal(819, 688, 54, TurnToGoal(564, 64, -110, 250, 3000), -112.22757);
+  CheckGoal(951, 357, 75, second, 212, false);
+  CheckGoal(951, 357, 75, second, 212, true, 201);
+  CheckGoal(542, 146, 75, second, 212);
+  CheckGoal(542, 500, 75, second, 212);
+  CheckGoal(0, 0, 350, TurnToGoal(100, 0, 358, 250, 3000), 360);
   CheckMovingRetry(120, 80, 1000, 140, "TIMEOUT");
   CheckMovingRetry(120, 1000, 1000, 140, "TIMEOUT");
   CheckMovingRetry(1000, 1000, 1000, 420, "MOVING");
@@ -162,6 +201,7 @@ int main() {
   Check(DriveStraight(100, 100, 100), false);
   Check(Turn(90, 100, 100), false);
   Check(TurnToHeading(90, 100, 100), false);
+  Check(TurnToGoal(0, 200, 90, 100, 100), false);
   Check(DriveCorner(100, 90, 100, 100, 100), false);
   Check(MoveToPoint(100, 100, 100, 100, 100), false);
   Check(MoveToWaypoint(100, 100, 100, 100, 10, 100), false);

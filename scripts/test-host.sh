@@ -38,6 +38,7 @@ run autonomous-corner src/autonomous.cpp tests/autonomous-corner-test.cpp
 run rolling-route src/autonomous.cpp tests/rolling-route-test.cpp
 run route-entry src/autonomous.cpp tests/route-entry-test.cpp
 run current-route -DBARTMOSS_CURRENT_ROUTE=1 src/autonomous.cpp src/route.cpp tests/route-entry-test.cpp
+run continue-route src/autonomous.cpp tests/continue-route-test.cpp
 run route-sequence src/autonomous.cpp tests/route-sequence-test.cpp
 run route-timeout src/autonomous.cpp tests/route-timeout-test.cpp
 run mechanism-route src/autonomous.cpp tests/mechanism-route-test.cpp
@@ -45,6 +46,7 @@ run mechanism-backend tests/mechanism-backend-test.cpp
 run direct-mechanism src/autonomous.cpp tests/direct-mechanism-test.cpp
 run timed-push tests/drive-push-test.cpp
 run autonomous-push src/autonomous.cpp tests/autonomous-push-test.cpp
+run wall-pose src/autonomous.cpp src/odometry.cpp tests/wall-pose-test.cpp
 run startup-mode tests/startup-mode-test.cpp
 run startup-route src/autonomous.cpp tests/startup-route-test.cpp
 run competition -pthread -I tests/competition-mocks src/competition-control.cpp tests/competition-control-test.cpp
@@ -57,7 +59,7 @@ run performance tests/performance-test.cpp
 run high-speed-concurrency -pthread -DBARTMOSS_HIGH_SPEED=1 -I tests/sampling-mocks src/runtime-info.cpp tests/runtime-info-test.cpp
 
 # 旧最大参数个数必须报缺少timeout，禁止默默给出默认超时。
-for kind in {0..22}; do
+for kind in {0..23}; do
   if "$compiler" -std=c++11 -fsyntax-only -I include -DMISSING_ROUTE_TIMEOUT="$kind" tests/route-timeout-test.cpp > build/host-tests/missing-timeout.log 2>&1; then
     printf 'Missing timeout unexpectedly compiled: %s\n' "$kind"
     exit 1
@@ -78,4 +80,4 @@ for kind in {0..22}; do
   cat build/host-tests/missing-timeout.log
   exit 1
 done
-printf 'All twenty-three route signatures reject missing timeout at compile time.\n'
+printf 'All twenty-four route signatures reject missing timeout at compile time.\n'

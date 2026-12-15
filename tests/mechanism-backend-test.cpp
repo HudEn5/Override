@@ -23,7 +23,7 @@ int main() {
   assert(toggle.zero_here(true));
   assert(toggle.LiftTo(0, 2300, false, true, 1500));
   assert(toggle.info().left_mV == -1500 && toggle.info().right_mV == -1500);
-  auto down = Frame(-2.1, -2.1);
+  auto down = Frame(-1.5, -1.5);
   down.left_deg_s = 40;
   down.right_deg_s = -40;
   toggle.observe(down, true, 10);
@@ -33,9 +33,29 @@ int main() {
   toggle.observe(down, true, 20);
   assert(toggle.info().left_mV == 0 && toggle.info().right_mV == 0 && toggle.busy());
   toggle.observe(Frame(-3.2, -2), true, 30);
-  assert(toggle.info().left_mV == -1000 && toggle.info().right_mV == -1000);
-  toggle.observe(Frame(-3, -3), true, 40);
+  assert(toggle.info().left_mV == -600 && toggle.info().right_mV == -600);
+  toggle.observe(Frame(-2.6, -2.6), true, 40);
   assert(toggle.info().left_mV == -1500 && toggle.info().right_mV == -1500);
+  // 两次实车记录中的低位只暂停预紧，任一侧未回弹到恢复点就不补压。
+  toggle.observe(Frame(-2.6, -4.6), true, 50);
+  assert(toggle.busy() && toggle.info().left_mV == 0 && toggle.info().right_mV == 0);
+  toggle.observe(Frame(-3.8, -3.6), true, 60);
+  assert(toggle.busy() && toggle.info().left_mV == 0 && toggle.info().right_mV == 0);
+  toggle.observe(Frame(-3.1, -2.9), true, 70);
+  assert(toggle.info().left_mV == 0);
+  toggle.observe(Frame(-3, -2.9), true, 80);
+  assert(toggle.info().left_mV == -900 && toggle.info().right_mV == -900);
+  toggle.observe(Frame(-6, -4), true, 90);
+  assert(toggle.busy() && toggle.info().left_mV == 0);
+  toggle.ReleasePreload();
+  auto released = toggle;
+  released.observe(Frame(-6.1, -4), true, 100);
+  assert(!std::strcmp(released.info().status, "POSITION LIMIT"));
+  assert(toggle.LiftTo(50, 4000) && toggle.info().left_mV > 0);
+  toggle.observe(Frame(0, 0), true, 100);
+  assert(toggle.busy());
+  toggle.observe(Frame(-2.2, 0), true, 110);
+  assert(!std::strcmp(toggle.info().status, "POSITION LIMIT"));
   toggle.cancel();
   assert(!toggle.LiftTo(0, 2300, false, true, 1501));
 

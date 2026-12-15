@@ -17,7 +17,8 @@ struct fixture {
     Selection.Update(input, available, field, sticks, stopped, ready, finished, now);
     access = runtime::SessionPermissions(Selection, available, field, false, false, false, available,
                                          runtime::competition_stage::none);
-    output = Driver.Update(input, access.manual, 5, 12000, 12000, 4000, 6000);
+    input.aux_toggle = input.test_start;  // 两个用途共用 A 键。
+    output = Driver.Update(input, access.manual, 5, 12000, 12000, 4000, 6000, access.aux_piston);
     assert(!(access.manual && access.autonomous));
   }
   void Choose(int key) {
@@ -38,12 +39,21 @@ int main() {
   rolling.Step();
   rolling.input.test_previous = true;
   rolling.Step();
-  assert(rolling.Selection.RollingTest() && !rolling.access.autonomous);
+  assert(rolling.Selection.Mode() == runtime::local_mode::select && !rolling.access.autonomous);
   rolling.Release();
-  assert(rolling.access.autonomous && rolling.Selection.RollingTest());
-  rolling.field = true;
+  assert(rolling.Selection.Mode() == runtime::local_mode::select && !rolling.access.autonomous);
+  // 下键和 A 同按再单独松开下键，不能误启动。
+  rolling.input.test_previous = rolling.input.test_start = true;
   rolling.Step();
-  assert(!rolling.Selection.RollingTest());
+  rolling.input.test_previous = false;
+  rolling.Step();
+  rolling.Release();
+  assert(rolling.Selection.Mode() == runtime::local_mode::select && !rolling.access.autonomous);
+  rolling.Choose(1);
+  assert(!rolling.access.autonomous);
+  rolling.Release();
+  assert(rolling.access.autonomous);
+  assert(!rolling.output.aux_piston && !rolling.access.aux_piston);
   fixture teaching;
   teaching.Step();
   teaching.input.test_next = true;
@@ -51,6 +61,9 @@ int main() {
   assert(teaching.Selection.Mode() == runtime::local_mode::teach && !teaching.access.manual);
   teaching.Release();
   assert(teaching.access.manual && !teaching.access.tests && !teaching.access.telemetry);
+  teaching.input.test_start = true;
+  teaching.Step();
+  assert(!teaching.output.aux_piston && !teaching.access.aux_piston);
   teaching.field = true;
   teaching.Step();
   assert(teaching.Selection.Mode() == runtime::local_mode::select && !teaching.access.manual);
@@ -153,6 +166,19 @@ int main() {
   assert(manual.Selection.Mode() == local_mode::manual && !manual.access.manual);
   manual.Release();
   assert(manual.access.manual && !manual.access.tests && !manual.access.autonomous);
+  manual.input.test_start = true;
+  manual.Step();
+  assert(manual.output.aux_piston && !manual.output.toggle_piston);
+  manual.Step();
+  assert(manual.output.aux_piston);
+  manual.input.toggle = true;
+  manual.Step();
+  assert(manual.output.aux_piston && manual.output.toggle_piston);
+  manual.Release();
+  assert(manual.output.aux_piston && manual.output.toggle_piston);
+  manual.input.test_start = true;
+  manual.Step();
+  assert(!manual.output.aux_piston && manual.output.toggle_piston);
   fixture test;
   test.Choose(4);
   for (int i = 0; i < 20; ++i) {
@@ -161,6 +187,10 @@ int main() {
   }
   test.Release();
   assert(test.access.tests && test.access.manual && !test.output.toggle_piston);
+  test.input.test_start = true;
+  test.Step();
+  assert(!test.output.aux_piston && !test.access.aux_piston);
+  test.Release();
   test.input.toggle = true;
   test.Step();
   assert(test.output.toggle_piston);
@@ -193,8 +223,15 @@ int main() {
     auto_run.Step();
     assert(auto_run.access.autonomous && !auto_run.access.manual);
   }
+  auto_run.input.test_start = true;
   auto_run.Step();
   assert(auto_run.Selection.Mode() == local_mode::manual && auto_run.access.manual);
+  auto_run.Step();
+  assert(!auto_run.output.aux_piston);
+  auto_run.Release();
+  auto_run.input.test_start = true;
+  auto_run.Step();
+  assert(auto_run.output.aux_piston);
   for (int i = 0; i < 10; ++i)
     auto_run.Step();
   assert(!auto_run.access.autonomous);
@@ -255,6 +292,7 @@ int main() {
       const auto actual = runtime::SessionPermissions(selection, cfg, true, en, driver, automatic, controller,
                                                       static_cast<runtime::competition_stage>(stage));
       assert(actual.manual == expected.manual && actual.autonomous == expected.autonomous);
+      assert(actual.aux_piston == expected.manual);
       assert(!actual.tests && !actual.telemetry && !actual.calibration);
     }
   fixture field;

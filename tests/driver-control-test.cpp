@@ -115,7 +115,25 @@ int main() {
   assert(!update().toggle_piston);
   manual::driver_control InitialOn(true);
   output = InitialOn.Update(input, false, 5, 12000, 6000, 4000, 5000);
-  assert(output.toggle_piston);
+  assert(output.toggle_piston && output.aux_piston);
+  // 断连期间保持 G 口，重连时持键无效；松开后可同时切换两路。
+  input = manual::input();
+  auto both = [&](bool enabled) {
+    return DriverControl.Update(input, enabled, 5, 12000, 6000, 4000, 5000, true);
+  };
+  assert(!both(true).aux_piston);
+  input.aux_toggle = true;
+  assert(both(true).aux_piston);
+  input.aux_toggle = false;
+  assert(both(false).aux_piston);
+  input.aux_toggle = true;
+  assert(both(true).aux_piston);
+  assert(both(true).aux_piston);
+  input.aux_toggle = false;
+  both(true);
+  input.aux_toggle = input.toggle = true;
+  output = both(true);
+  assert(!output.aux_piston && output.toggle_piston);
   output = DriverControl.Update(input, true, 5, 12000, 6000, 4000, -5000);
   input.claw_close = true;
   output = DriverControl.Update(input, true, 5, 12000, 6000, 4000, -5000);

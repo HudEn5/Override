@@ -364,7 +364,8 @@ int main() {
   compressed.Tick();
   compressed.arm_deg = -3.2;
   compressed.Tick();
-  assert(compressed.applied.arm_mV == -750 && std::strcmp(compressed.arm.LiftInfo().status, "TOGGLE SOFT") == 0);
+  assert(compressed.applied.arm_mV < 0 && compressed.applied.arm_mV > -600);
+  assert(std::strcmp(compressed.arm.LiftInfo().status, "TOGGLE SOFT") == 0);
   compressed.arm_deg = -3.65;
   compressed.Tick();
   assert(compressed.applied.arm_mV == 0 && compressed.program.Info().active);
@@ -374,7 +375,7 @@ int main() {
   assert(compressed.applied.arm_mV == 0);
   compressed.arm_deg = -2.8;
   compressed.Tick();
-  assert(compressed.applied.arm_mV == -1500);
+  assert(compressed.applied.arm_mV < 0 && compressed.applied.arm_mV > -1500);
   compressed.arm_deg = -1.5;
   compressed.Tick();
   assert(compressed.applied.arm_mV == -1500);
@@ -387,9 +388,18 @@ int main() {
   assert(compressed.applied.arm_mV == 12000);
   compressed.Run();
   assert(compressed.program.Info().result == route_result::done && compressed.arm_deg >= 50);
+  robot bottomed;
+  bottomed.Tick();
+  bottomed.arm_deg = -4.6;
+  bottomed.Tick();
+  assert(bottomed.applied.arm_mV == 0 && bottomed.applied.arm_stop == manual::stopping::hold);
+  assert(bottomed.program.Info().active && bottomed.program.Info().left_mV == -3500 &&
+         bottomed.program.Info().right_mV == -3500);
+  bottomed.Run();
+  assert(bottomed.program.Info().result == route_result::done && bottomed.arm_deg >= 50);
   robot overtravel;
   overtravel.Tick();
-  overtravel.arm_deg = -4.2;
+  overtravel.arm_deg = -6.2;
   overtravel.Tick();
   assert(overtravel.applied.arm_mV == 0 && overtravel.program.Info().result == route_result::error);
   robot takeover;
